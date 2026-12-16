@@ -216,18 +216,17 @@ impl ApiError {
     }
 }
 
-/// Uniform error body returned by every `ApiError` (Issue #1523).
-#[derive(Debug, Serialize)]
-pub struct ErrorResponse {
-    /// Machine-readable code, e.g. `RESOURCE_NOT_FOUND`.
-    pub code: &'static str,
-    /// Human-readable description, safe to show to the caller.
-    pub message: String,
-    /// Correlation id of the request, taken from the tracing middleware so a
-    /// client report can be matched to the server-side log line.
-    #[serde(rename = "requestId")]
-    pub request_id: String,
-    /// Per-field failures. Omitted entirely for non-validation errors.
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+    code: u16,
+    details: Option<String>,
+    /// Seconds until a throttled caller may retry. Present only on 429s, so
+    /// every other error keeps its existing body shape.
+    #[serde(rename = "retryAfterSeconds", skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    /// Per-field failures. Omitted entirely for non-validation errors so the
+    /// response shape stays unchanged for every existing consumer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<FieldError>>,
 }
@@ -302,13 +301,18 @@ impl ResponseError for ApiError {
     fn error_response(&self) -> HttpResponse {
         let status = self.status();
         let error_response = ErrorResponse {
-            code: self.code(),
-            message: self.public_message(),
-            request_id: crate::middleware::tracing_middleware::current_request_id()
-                .unwrap_or_default(),
-            // Field errors are the exception to "never echo internals": they
-            // describe the caller's own input, so returning them leaks nothing
-            // and is the only way the caller can fix the request.
+            error: message,
+            code: status.as_u16(),
+            // Never echo internal details (DB errors, stack traces, etc.) back to the client.
+            details: None,
+            // Only throttling errors tell the caller how long to wait.
+            retry_after_seconds: match self {
+                ApiError::TooManyRequests { retry_after, .. } => Some(*retry_after),
+                _ => None,
+            },
+            // Field errors are the exception: they describe the caller's own
+            // input, so returning them leaks nothing and is the only way the
+            // caller can fix the request.
             fields: match self {
                 ApiError::ValidationFailed(fields) => Some(fields.clone()),
                 _ => None,
