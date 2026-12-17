@@ -31,6 +31,7 @@ import {
 import { cn, formatDate } from "@/lib/utils";
 import { MatchHubDetails, MatchDetail } from "@/types/match";
 import { PageErrorBoundary } from "@/components/common/PageErrorBoundary";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 export function MatchHubPageClient() {
   return (
@@ -459,12 +460,12 @@ function MatchHubPageContent() {
                   <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {match.screenshots.map((src, index) => (
                       <a key={src} href={src} target="_blank" rel="noopener noreferrer">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <OptimisedImage
                           src={src}
                           alt={`Match result screenshot ${index + 1}`}
-                          className="w-full rounded-2xl border border-border object-cover"
-                          loading="lazy"
+                          width={640}
+                          height={360}
+                          className="h-auto w-full rounded-2xl border border-border object-cover"
                         />
                       </a>
                     ))}

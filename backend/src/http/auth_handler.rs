@@ -175,13 +175,24 @@ pub async fn register(
 
 /// POST /api/auth/login
 pub async fn login(
+    http_req: HttpRequest,
     auth_service: web::Data<AuthService>,
     jwt_service: web::Data<Arc<JwtService>>,
     request: web::Json<LoginRequest>,
 ) -> Result<impl Responder, ApiError> {
     info!(email = %request.email, "Login request received");
 
-    let response: AuthResponse = auth_service.login(request.into_inner()).await?;
+    let mut login_request = request.into_inner();
+    // Device binding (#1717): accept the fingerprint from the body or header.
+    if login_request.device_fingerprint.is_none() {
+        login_request.device_fingerprint = http_req
+            .headers()
+            .get(crate::auth::device_service::DEVICE_FINGERPRINT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+    }
+
+    let response: AuthResponse = auth_service.login(login_request).await?;
 
     let refresh_max_age = jwt_service.refresh_token_expiry_secs();
     let access_expires_in = jwt_service.access_token_expiry_secs();

@@ -20,3 +20,6 @@ export type { SwitchProps } from './Switch';
 
 export { Select } from './Select';
 export type { SelectProps } from './Select';
+
+export { OptimisedImage, AVATAR_SILHOUETTE_DATA_URL, DEFAULT_BLUR_DATA_URL } from './OptimisedImage';
+export type { OptimisedImageProps, OptimisedImageVariant } from './OptimisedImage';

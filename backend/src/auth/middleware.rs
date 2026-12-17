@@ -91,6 +91,8 @@ where
             match jwt_service.validate_token(&token).await {
                 Ok(claims) => {
                     debug!(user_id = %claims.sub, "Request authenticated");
+                    // Reject tokens replayed from another device (#1717).
+                    crate::middleware::authorization::enforce_device_binding(&req, &claims)?;
                     req.extensions_mut().insert(claims);
                     service.call(req).await
                 }

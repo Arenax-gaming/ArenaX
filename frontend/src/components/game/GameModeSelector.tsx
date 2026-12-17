@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useAnalytics } from '@/hooks/useAnalytics';
-import Image from 'next/image';
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 interface GameMode {
   id: string;
@@ -109,7 +109,7 @@ export default function GameModeSelector({ onSelect, selectedMode }: GameModeSel
             {/* Image container with reserved space */}
             <div className="relative w-full aspect-video bg-muted/20">
               {!imageErrors.has(mode.id) ? (
-                <Image
+                <OptimisedImage
                   src={mode.image}
                   alt={`${mode.name} preview`}
                   fill

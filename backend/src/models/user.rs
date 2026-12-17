@@ -110,6 +110,11 @@ pub struct CreateUserRequest {
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+    /// Client-computed device fingerprint (#1717). Also accepted via the
+    /// `X-Device-Fingerprint` header. When present the issued tokens carry a
+    /// `device_id` claim bound to it.
+    #[serde(default)]
+    pub device_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

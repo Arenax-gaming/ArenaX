@@ -11,6 +11,25 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+/// Request header carrying the client-computed device fingerprint (#1717).
+pub const DEVICE_FINGERPRINT_HEADER: &str = "X-Device-Fingerprint";
+
+/// Derive the `device_id` JWT claim from a client-submitted fingerprint.
+///
+/// The raw fingerprint is never stored in the token; only its SHA-256 (hex)
+/// is, so two requests are on the same device iff their derived ids match.
+/// Returns `None` for an empty/blank fingerprint.
+pub fn device_id_from_fingerprint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"arenax-device-id:");
+    hasher.update(trimmed.as_bytes());
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 /// Device information provided during registration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {

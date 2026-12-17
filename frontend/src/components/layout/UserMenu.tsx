@@ -2,7 +2,7 @@
 
 import { useRef, useEffect, useState } from "react";
 import Link from "next/link";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { usePathname } from "next/navigation";
 import { Bell, LogOut, User, Wallet } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
@@ -45,7 +45,7 @@ export function UserMenu() {
         aria-label="User menu"
       >
         {user.avatar ? (
-          <Image
+          <OptimisedImage variant="avatar"
             src={user.avatar}
             alt=""
             fill

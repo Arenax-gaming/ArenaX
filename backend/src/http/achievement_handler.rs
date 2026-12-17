@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use redis::aio::ConnectionManager;
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -32,6 +33,40 @@ pub async fn list_achievements(
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "success": true,
         "data": achievements
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AchievementLeaderboardQuery {
+    pub category: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// GET /api/achievements/leaderboard?category=&cursor=&limit=
+///
+/// Players ranked by total unlocked achievement points, optionally filtered
+/// to one achievement category, cursor-paginated and cached for 5 minutes
+/// (#1716).
+pub async fn get_achievement_leaderboard(
+    pool: web::Data<PgPool>,
+    redis: Option<web::Data<ConnectionManager>>,
+    query: web::Query<AchievementLeaderboardQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let service = AchievementService::new(pool.get_ref().clone());
+    let q = query.into_inner();
+    let page = service
+        .get_achievement_leaderboard(
+            redis.as_ref().map(|r| r.get_ref()),
+            q.category,
+            q.cursor,
+            q.limit,
+        )
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "data": page
     })))
 }
 

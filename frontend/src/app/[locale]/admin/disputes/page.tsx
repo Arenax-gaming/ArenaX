@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useCallback } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { ProtectedPage } from "@/components/navigation/ProtectedPage";
@@ -393,7 +393,7 @@ function DisputeRow({ dispute, onResolve, resolvingId }: DisputeRowProps) {
                         className="aspect-square bg-muted rounded-md overflow-hidden border relative block hover:opacity-80 transition-opacity focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
                         aria-label={`Evidence ${idx + 1} (opens in new tab)`}
                       >
-                        <Image
+                        <OptimisedImage
                           src={url}
                           alt={`Evidence ${idx + 1}`}
                           fill

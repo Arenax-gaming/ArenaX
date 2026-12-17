@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo, Suspense } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useSearchParams, useRouter, usePathname } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -508,7 +508,7 @@ function LeaderboardContent() {
                             <td className="py-3 px-4">
                               <div className="flex items-center gap-2">
                                 {player.avatarUrl ? (
-                                  <Image
+                                  <OptimisedImage variant="avatar"
                                     src={player.avatarUrl}
                                     alt=""
                                     width={28}

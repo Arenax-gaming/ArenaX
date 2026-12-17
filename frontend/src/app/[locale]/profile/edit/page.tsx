@@ -4,7 +4,6 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from "react
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter, useSearchParams } from "next/navigation";
-import Image from "next/image";
 import { CheckCircle, AlertTriangle, Twitter, Github, Twitch } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useUsernameAvailability } from "@/hooks/useUsernameAvailability";

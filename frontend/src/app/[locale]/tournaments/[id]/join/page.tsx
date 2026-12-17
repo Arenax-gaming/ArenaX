@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { RegistrationForm } from "@/components/tournaments/RegistrationForm";
 import { Button } from "@/components/ui/Button";
@@ -106,7 +106,7 @@ export default function TournamentJoinPage() {
         </Button>
 
         <div className="relative mb-6 h-48 w-full overflow-hidden rounded-lg bg-muted">
-          <Image
+          <OptimisedImage
             src={resolveTournamentBanner(tournament)}
             alt={`${tournament.name} banner`}
             fill

@@ -17,6 +17,7 @@ import {
   validateAvatarFile,
   type AvatarMimeType,
 } from "@/api/profileSettings";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 interface AvatarUploadProps {
   /** Current avatar URL (already CDN + versioned). */
@@ -83,9 +84,11 @@ export function AvatarUpload({ avatarUrl, username, onUploaded }: AvatarUploadPr
     <div className="flex items-center gap-5">
       <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-full border bg-muted">
         {currentUrl ? (
-          // eslint-disable-next-line @next/next/no-img-element -- CDN URL with cache-busting query
-          <img
+          <OptimisedImage
+            variant="avatar"
             src={currentUrl}
+            width={80}
+            height={80}
             alt={username ? `${username}'s avatar` : "Your avatar"}
             className="h-full w-full object-cover"
           />
