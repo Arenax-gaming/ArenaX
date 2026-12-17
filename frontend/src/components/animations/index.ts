@@ -12,3 +12,5 @@ export {
   MotionCard,
   MotionButton,
 } from "./MicroInteractions";
+export { WinnerPodium } from "./WinnerPodium";
+export type { PodiumEntry } from "./WinnerPodium";

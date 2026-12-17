@@ -13,8 +13,11 @@ import {
     resetPassword,
     enroll2FA,
     verifyAndEnable2FA,
-    login2FA
+    login2FA,
+    createImpersonationToken,
+    IMPERSONATION_TOKEN_TTL_SECONDS
 } from '../services/auth.service';
+import { AuditService, AuditStatus } from '../services/audit.service';
 import { HttpError } from '../utils/http-error';
 
 const parseBody = <T>(schema: z.ZodSchema<T>, body: unknown): T => {
@@ -213,6 +216,62 @@ export const login2FAHandler = async (req: Request, res: Response, next: NextFun
         const payload = parseBody(login2FASchema, req.body);
         const result = await login2FA(payload);
         res.status(200).json(result);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * POST /admin/impersonate/:userId (#1695)
+ * SUPER_ADMIN only (enforced by route middleware). Issues a 15-minute
+ * impersonation token and records the issuance in the audit log.
+ */
+export const impersonateUser = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const adminId = req.user!.id;
+        const { userId } = req.params;
+
+        let result;
+        try {
+            result = await createImpersonationToken(adminId, userId);
+        } catch (error) {
+            await AuditService.log({
+                userId: adminId,
+                role: req.user!.role,
+                action: 'ADMIN_IMPERSONATE_USER',
+                status: AuditStatus.FAILED,
+                targetType: 'USER',
+                targetId: userId,
+                ipAddress: req.ip,
+                userAgent: req.get('user-agent'),
+                details: { reason: (error as Error).message }
+            }).catch(() => undefined);
+            throw error;
+        }
+
+        await AuditService.log({
+            userId: adminId,
+            role: req.user!.role,
+            action: 'ADMIN_IMPERSONATE_USER',
+            targetType: 'USER',
+            targetId: userId,
+            ipAddress: req.ip,
+            userAgent: req.get('user-agent'),
+            details: {
+                impersonated_by: adminId,
+                expiresAt: result.expiresAt,
+                ttlSeconds: IMPERSONATION_TOKEN_TTL_SECONDS
+            }
+        });
+
+        res.status(201).json({
+            accessToken: result.accessToken,
+            tokenType: 'Bearer',
+            expiresIn: IMPERSONATION_TOKEN_TTL_SECONDS,
+            expiresAt: result.expiresAt,
+            impersonatedBy: adminId,
+            user: result.user
+        });
     } catch (error) {
         next(error);
     }

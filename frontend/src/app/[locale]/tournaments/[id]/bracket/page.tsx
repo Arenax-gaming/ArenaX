@@ -73,7 +73,11 @@ export default function TournamentBracketPage() {
 
         {/* Bracket, seeding editor, or unavailable */}
         {bracketData ? (
-          <TournamentBracket bracketData={bracketData} currentUserId={currentUserId} />
+          <TournamentBracket
+            bracketData={bracketData}
+            currentUserId={currentUserId}
+            tournamentStatus={tournament.status}
+          />
         ) : isOrganizer ? (
           <div className="space-y-4">
             <div>
