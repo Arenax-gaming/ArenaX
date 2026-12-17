@@ -1,8 +1,7 @@
 "use client";
 
 import { TxHistoryItem } from "@/lib/wallet/types";
-import { CopyButton } from "@/components/common/CopyButton";
-import { truncateAddress } from "./AddressDisplay";
+import { StellarExplorerLink } from "@/components/stellar/StellarExplorerLink";
 
 interface TransactionRowProps {
   item: TxHistoryItem;
@@ -20,7 +19,7 @@ const statusStyles: Record<TxHistoryItem["status"], string> = {
   failed: "bg-destructive/10 text-red-900 dark:bg-destructive/20/25 dark:text-destructive-foreground",
 };
 
-/** One transaction in the wallet history, with a copyable hash (Issue #1336). */
+/** One transaction in the wallet history, with an explorer-linked, copyable hash. */
 export function TransactionRow({ item }: TransactionRowProps) {
   return (
     <div className="space-y-2 rounded-md border bg-muted/20 p-3 text-sm">
@@ -46,25 +45,10 @@ export function TransactionRow({ item }: TransactionRowProps) {
 
       <div className="flex flex-wrap items-center gap-3 text-xs">
         {item.hash && (
-          <span className="inline-flex items-center gap-1 font-mono text-muted-foreground">
+          <span className="inline-flex items-center gap-1 text-muted-foreground">
             Hash:{" "}
-            <span title={item.hash}>{truncateAddress(item.hash, 8)}</span>
-            <CopyButton
-              value={item.hash}
-              label="transaction hash"
-              successMessage="Transaction hash copied"
-            />
+            <StellarExplorerLink hash={item.hash} href={item.explorerUrl} />
           </span>
-        )}
-        {item.explorerUrl && (
-          <a
-            href={item.explorerUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-primary hover:underline dark:text-primary/80"
-          >
-            View Explorer
-          </a>
         )}
       </div>
 

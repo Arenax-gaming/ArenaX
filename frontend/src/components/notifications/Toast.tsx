@@ -12,6 +12,11 @@ import {
 import { useNotifications } from "@/contexts/NotificationContext";
 import { Button } from "@/components/ui/Button";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
+import {
+  ConfettiBurst,
+  type ConfettiOrigin,
+} from "@/components/achievements/ConfettiBurst";
+import { RARITY_CONFETTI } from "@/components/achievements/RarityIndicator";
 
 const typeConfig: Record<
   NotificationType,
@@ -67,8 +72,22 @@ function ToastItem({ toast }: { toast: ToastNotification }) {
   const opacity = useTransform(x, [-200, 0, 200], [0, 1, 0]);
   const rotate = useTransform(x, [-200, 0, 200], [-15, 0, 15]);
   const prefersReducedMotion = useReducedMotion();
+  const toastRef = useRef<HTMLDivElement>(null);
+  const [confettiOrigin, setConfettiOrigin] = useState<ConfettiOrigin | null>(
+    null,
+  );
+  const rarity = toast.achievementRarity;
 
   progressRef.current = progress;
+
+  // Achievement toasts only: emit confetti from the toast's position once.
+  useEffect(() => {
+    if (!rarity || prefersReducedMotion || !toastRef.current) return;
+    const rect = toastRef.current.getBoundingClientRect();
+    setConfettiOrigin({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+    const t = setTimeout(() => setConfettiOrigin(null), 2600);
+    return () => clearTimeout(t);
+  }, [rarity, prefersReducedMotion]);
 
   useEffect(() => {
     if (!toast.duration || toast.duration <= 0) return;
@@ -108,9 +127,20 @@ function ToastItem({ toast }: { toast: ToastNotification }) {
       }
     : {};
 
+  const glowStyle =
+    rarity && prefersReducedMotion
+      ? { boxShadow: `0 0 0 2px ${RARITY_CONFETTI[rarity].glow}, 0 0 24px 6px ${RARITY_CONFETTI[rarity].glow}` }
+      : undefined;
+
   return (
+    <>
+    {confettiOrigin && rarity && (
+      <ConfettiBurst rarity={rarity} origin={confettiOrigin} />
+    )}
     <motion.div
+      ref={toastRef}
       role="alert"
+      data-achievement-rarity={rarity}
       {...motionProps}
       initial={
         prefersReducedMotion
@@ -129,7 +159,7 @@ function ToastItem({ toast }: { toast: ToastNotification }) {
       dragConstraints={prefersReducedMotion ? undefined : { left: 0, right: 0 }}
       dragElastic={prefersReducedMotion ? 0 : 0.7}
       onDragEnd={prefersReducedMotion ? undefined : handleDragEnd}
-      style={{ x, opacity, rotate }}
+      style={{ x, opacity, rotate, ...glowStyle }}
       onMouseEnter={() => setIsPaused(true)}
       onMouseLeave={() => setIsPaused(false)}
       className={cn(
@@ -176,6 +206,7 @@ function ToastItem({ toast }: { toast: ToastNotification }) {
         </div>
       )}
     </motion.div>
+    </>
   );
 }
 
