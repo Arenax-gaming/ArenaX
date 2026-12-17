@@ -45,6 +45,7 @@ import Link from "next/link";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { SpectatorChatOverlay } from "./SpectatorChatOverlay";
+import { NetworkQualityIndicator } from "./NetworkQualityIndicator";
 import { useSpectatorWebSocket } from "@/hooks/useSpectatorWebSocket";
 import { formatDate } from "@/lib/utils";
 import { cn } from "@/lib/utils";
@@ -68,6 +69,8 @@ export interface SpectatorModeProps {
   spectatorLimit?: number;
   /** Fires when the user exits spectator mode */
   onExit?: () => void;
+  /** Rolling WebSocket round-trip latency for the network indicator (#1702). */
+  latencyMs?: number | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -231,6 +234,7 @@ export function SpectatorMode({
   currentUserName,
   spectatorLimit,
   onExit,
+  latencyMs = null,
 }: SpectatorModeProps) {
   const isLive =
     match.status === "in_progress" || match.status === "disputed";
@@ -327,6 +331,7 @@ export function SpectatorMode({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
+              {isLive && <NetworkQualityIndicator latencyMs={latencyMs} />}
               {/* Connection pill */}
               {isLive && (
                 <div
