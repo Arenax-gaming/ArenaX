@@ -6,6 +6,7 @@ import { ChevronUp, ChevronDown } from 'lucide-react';
 import { FixedSizeList, ListChildComponentProps } from 'react-window';
 import { useVirtualScrollAnalytics } from '@/hooks/useVirtualScrollAnalytics';
 import { ReputationBalanceValue } from '@/components/profile/ReputationBalance';
+import { PlayerReputationBadge } from '@/components/profile/ReputationBadge';
 
 export interface LeaderboardEntry {
   rank: number;
@@ -99,6 +100,7 @@ function LeaderboardRow({
         <span className="font-medium text-sm text-foreground truncate">
           {entry.username}
         </span>
+        <PlayerReputationBadge userId={entry.userId} className="shrink-0" />
       </div>
 
       {/* Points */}

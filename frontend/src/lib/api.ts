@@ -62,6 +62,16 @@ import { pinnedFetch } from "../api/certificatePinning";
 // attaches the auth_token and auth_refresh_token cookies.
 // ---------------------------------------------------------------------------
 
+/** An active login session as returned by `GET /auth/sessions`. */
+export interface AuthSession {
+  id: string;
+  device_name: string | null;
+  ip_address: string | null;
+  location: string | null;
+  last_active_at: string;
+  is_current: boolean;
+}
+
 class ApiClient {
   private baseURL: string;
 
@@ -279,6 +289,31 @@ class ApiClient {
       "/auth/resend-verification-email",
       { method: "POST", body: JSON.stringify({ email }) },
     );
+  }
+
+  // ── Active sessions (#1705) ───────────────────────────────────────────────────
+
+  /** GET /api/auth/sessions — every active session for the current user. */
+  async getSessions(): Promise<AuthSession[]> {
+    const res = await this.request<AuthSession[] | { sessions?: AuthSession[]; data?: AuthSession[] }>(
+      "/auth/sessions",
+    );
+    if (Array.isArray(res)) return res;
+    return res.sessions ?? res.data ?? [];
+  }
+
+  /** DELETE /api/auth/sessions/:id — terminate one session (remote logout). */
+  async revokeSession(sessionId: string): Promise<void> {
+    await this.request<unknown>(`/auth/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  /** DELETE /api/auth/sessions — terminate every session except the current one. */
+  async revokeOtherSessions(): Promise<void> {
+    await this.request<unknown>("/auth/sessions?except=current", {
+      method: "DELETE",
+    });
   }
 
   // ── Two-factor authentication (#1560) ─────────────────────────────────────────

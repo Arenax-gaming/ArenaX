@@ -494,3 +494,127 @@ export function useMatchScoreReporting(
     clearConflict,
   };
 }
+
+// ---------------------------------------------------------------------------
+// useQueueStatsWebSocket (#1706)
+//
+// Subscribes to `queue:stats` events for a matchmaking queue. Message shape:
+//   { type: "queue:stats", playersSearching, averageWaitSeconds, position }
+// (snake_case variants are accepted too). Reconnects with exponential
+// back-off and exposes `isReconnecting` so the UI can say "Reconnecting...".
+// ---------------------------------------------------------------------------
+
+export interface QueueStats {
+  playersSearching: number;
+  averageWaitSeconds: number;
+  /** 1-based queue position of the current user, or null if unknown. */
+  position: number | null;
+  receivedAt: number;
+}
+
+export function parseQueueStatsMessage(raw: unknown): QueueStats | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as Record<string, unknown>;
+  const type = d.type ?? d.event;
+  if (type !== "queue:stats") return null;
+  const p = (d.payload && typeof d.payload === "object" ? d.payload : d) as Record<string, unknown>;
+  const num = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = p[k];
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+    }
+    return null;
+  };
+  const players = num("playersSearching", "players_searching");
+  const avg = num("averageWaitSeconds", "average_wait_seconds", "avgWaitSeconds");
+  if (players === null || avg === null) return null;
+  return {
+    playersSearching: Math.max(0, Math.round(players)),
+    averageWaitSeconds: Math.max(0, avg),
+    position: num("position", "queuePosition", "queue_position"),
+    receivedAt: Date.now(),
+  };
+}
+
+export function useQueueStatsWebSocket({
+  gameMode,
+  enabled = true,
+}: {
+  gameMode: string;
+  enabled?: boolean;
+}) {
+  const [stats, setStats] = useState<QueueStats | null>(null);
+  const [isConnected, setIsConnected] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryRef = useRef(0);
+
+  useEffect(() => {
+    if (!enabled || !gameMode) return;
+    let closed = false;
+
+    const open = () => {
+      if (closed) return;
+      const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(
+          `${protocol}://${window.location.host}/ws/queue/${encodeURIComponent(gameMode)}`,
+        );
+      } catch {
+        return;
+      }
+      wsRef.current = ws;
+      ws.onopen = () => {
+        retryRef.current = 0;
+        setIsConnected(true);
+        setIsReconnecting(false);
+        try {
+          ws.send(JSON.stringify({ type: "subscribe", topic: "queue:stats", gameMode }));
+        } catch {
+          /* socket closing */
+        }
+      };
+      ws.onmessage = (event: MessageEvent) => {
+        try {
+          const parsed = parseQueueStatsMessage(JSON.parse(event.data as string));
+          if (parsed) setStats(parsed);
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+      ws.onerror = () => ws.close();
+      ws.onclose = () => {
+        setIsConnected(false);
+        if (closed) return;
+        setIsReconnecting(true);
+        const delay = Math.min(
+          INITIAL_RECONNECT_DELAY_MS * 2 ** retryRef.current,
+          MAX_RECONNECT_DELAY_MS,
+        );
+        retryRef.current += 1;
+        timerRef.current = setTimeout(open, delay);
+      };
+    };
+
+    open();
+    return () => {
+      closed = true;
+      if (timerRef.current) clearTimeout(timerRef.current);
+      const ws = wsRef.current;
+      if (ws) {
+        ws.onclose = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onopen = null;
+        ws.close(1000, "Client disconnect");
+      }
+      wsRef.current = null;
+      setIsConnected(false);
+      setIsReconnecting(false);
+    };
+  }, [gameMode, enabled]);
+
+  return { stats, isConnected, isReconnecting };
+}

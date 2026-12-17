@@ -174,3 +174,84 @@ export function useReputationBalance(publicKey?: string) {
     staleTime: 60_000,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Display tiers (Bronze / Silver / Gold / Platinum) for profile + leaderboard
+// ---------------------------------------------------------------------------
+
+export type ReputationDisplayTier = "bronze" | "silver" | "gold" | "platinum";
+
+export const DISPLAY_TIER_CONFIG: Record<
+  ReputationDisplayTier,
+  { label: string; minScore: number; description: string; className: string; glow: string }
+> = {
+  bronze: {
+    label: "Bronze",
+    minScore: 0,
+    description: "New or recovering standing. Keep playing fair to climb.",
+    className:
+      "text-orange-700 bg-orange-100 border-orange-300 dark:text-orange-300 dark:bg-orange-500/10 dark:border-orange-500/30",
+    glow: "rgba(234, 88, 12, 0.6)",
+  },
+  silver: {
+    label: "Silver",
+    minScore: 250,
+    description: "Solid fair-play record.",
+    className:
+      "text-slate-700 bg-slate-100 border-slate-300 dark:text-slate-200 dark:bg-slate-400/10 dark:border-slate-400/30",
+    glow: "rgba(148, 163, 184, 0.7)",
+  },
+  gold: {
+    label: "Gold",
+    minScore: 500,
+    description: "Consistently trusted player in good standing.",
+    className:
+      "text-yellow-700 bg-yellow-100 border-yellow-300 dark:text-yellow-300 dark:bg-yellow-500/10 dark:border-yellow-500/30",
+    glow: "rgba(234, 179, 8, 0.7)",
+  },
+  platinum: {
+    label: "Platinum",
+    minScore: 800,
+    description: "Top-tier reputation: exemplary fair play and performance.",
+    className:
+      "text-cyan-700 bg-cyan-100 border-cyan-300 dark:text-cyan-200 dark:bg-cyan-400/10 dark:border-cyan-400/30",
+    glow: "rgba(34, 211, 238, 0.7)",
+  },
+};
+
+const DISPLAY_TIER_ORDER: ReputationDisplayTier[] = ["platinum", "gold", "silver", "bronze"];
+
+/** Map a numeric reputation score to its display tier. */
+export function getDisplayTier(score: number): ReputationDisplayTier {
+  return (
+    DISPLAY_TIER_ORDER.find((t) => score >= DISPLAY_TIER_CONFIG[t].minScore) ?? "bronze"
+  );
+}
+
+export interface PlayerReputationTier {
+  tier: ReputationDisplayTier;
+  score: number;
+}
+
+/**
+ * Reputation tier for a player. Resolves to `null` (not an error) when the
+ * player has no reputation data yet (404 / empty body).
+ */
+export function usePlayerReputationTier(userId?: string) {
+  return useQuery<PlayerReputationTier | null>({
+    queryKey: [...REPUTATION_KEYS.player(userId ?? ""), "tier"],
+    queryFn: async () => {
+      const res = await fetch(`${API_BASE}/reputation/player/${userId}`);
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error("Failed to fetch reputation");
+      const json = await res.json();
+      const data = (json?.data ?? json) as Partial<ReputationData> | null;
+      if (!data || typeof data.fair_play_score !== "number") return null;
+      const score = Math.round(data.fair_play_score);
+      return { tier: getDisplayTier(score), score };
+    },
+    enabled: !!userId,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
