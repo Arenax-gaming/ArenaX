@@ -200,6 +200,13 @@ pub struct ReportScoreRequest {
     pub opponent_score: i32,
     pub proof_url: Option<String>,
     pub telemetry_data: Option<String>,
+    /// Unrounded score as reported by the game integration. When present it is
+    /// rounded with the game type's rule and replaces `score`.
+    #[serde(default)]
+    pub raw_score: Option<f64>,
+    /// Unrounded opponent score; rounded the same way as `raw_score`.
+    #[serde(default)]
+    pub raw_opponent_score: Option<f64>,
 }
 
 /// One attempt to submit a score report, recorded for anti-spam enforcement.

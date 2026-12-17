@@ -34,6 +34,7 @@ pub mod async_validator;
 pub mod custom;
 pub mod i18n;
 pub mod json_schema;
+pub mod score_rounding;
 
 use std::marker::PhantomData;
 
