@@ -1467,7 +1467,50 @@ impl TournamentService {
     async fn start_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
         let seeding = crate::orchestrator::SeedingEngine::new(self.db_pool.clone());
         seeding.seed_and_generate_bracket(tournament_id).await?;
+        self.spawn_tournament_start_notifications(tournament_id);
         Ok(())
+    }
+
+    /// Tells every active participant the tournament has started (#1682).
+    /// Runs in the background so the status change isn't held up by push
+    /// delivery; sends fan out concurrently, capped at `FAN_OUT_CONCURRENCY`.
+    fn spawn_tournament_start_notifications(&self, tournament_id: Uuid) {
+        use crate::service::notification_service::{fan_out_notifications, FAN_OUT_CONCURRENCY};
+
+        let pool = self.db_pool.clone();
+        let push = self
+            .push_service
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::service::PushNotificationService::new(None)));
+        tokio::spawn(async move {
+            let players: Vec<Uuid> = match sqlx::query_scalar(
+                "SELECT user_id FROM tournament_participants WHERE tournament_id = $1 AND status = $2",
+            )
+            .bind(tournament_id)
+            .bind(ParticipantStatus::Active)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(players) => players,
+                Err(error) => {
+                    tracing::error!(%tournament_id, %error, "could not load players for start notifications");
+                    return;
+                }
+            };
+
+            fan_out_notifications("tournament_started", players, FAN_OUT_CONCURRENCY, move |user_id| {
+                let (pool, push) = (pool.clone(), push.clone());
+                async move {
+                    let mut data = HashMap::new();
+                    data.insert("type".to_string(), "tournament_started".to_string());
+                    data.insert("tournament_id".to_string(), tournament_id.to_string());
+                    push.notify_user(&pool, user_id, "Tournament started", "Your tournament has started.", data)
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await;
+        });
     }
 
     async fn complete_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
