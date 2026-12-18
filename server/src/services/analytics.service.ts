@@ -33,6 +33,8 @@ export interface AnalyticsEvent {
     userId: string;
     eventType: AnalyticsEventType;
     data: Record<string, unknown>;
+    country: string;
+    region: string;
     timestamp: number;
 }
 
@@ -170,13 +172,27 @@ export const createAnalyticsService = (
     const trackEvent = async (
         userId: string,
         eventType: AnalyticsEventType,
-        data: Record<string, unknown> = {}
+        data: Record<string, unknown> = {},
+        geo?: { country?: string; region?: string }
     ): Promise<AnalyticsEvent> => {
+        const country =
+            geo?.country ||
+            (typeof data.country === 'string' && data.country.trim() !== '' ? data.country : 'unknown');
+        const region =
+            geo?.region ||
+            (typeof data.region === 'string' && data.region.trim() !== '' ? data.region : 'unknown');
+
         const event: AnalyticsEvent = {
             id: uuid(),
             userId,
             eventType,
-            data,
+            data: {
+                ...data,
+                country,
+                region,
+            },
+            country,
+            region,
             timestamp: now(),
         };
         events.push(event);
