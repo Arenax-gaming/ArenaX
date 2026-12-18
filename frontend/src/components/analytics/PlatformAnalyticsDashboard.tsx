@@ -70,7 +70,7 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub?: s
  */
 export function PlatformAnalyticsDashboard() {
   return (
-    <main className="min-h-screen bg-gray-950 p-4 text-white sm:p-6">
+    <div className="min-h-screen bg-gray-950 p-4 text-white sm:p-6">
       <h1 className="mb-6 text-xl font-bold">Analytics Dashboard</h1>
 
       {/* KPI cards */}
@@ -179,6 +179,6 @@ export function PlatformAnalyticsDashboard() {
           </tbody>
         </table>
       </section>
-    </main>
+    </div>
   );
 }

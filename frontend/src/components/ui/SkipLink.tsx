@@ -24,12 +24,16 @@ interface SkipLinkProps {
  *   the skip (not just scroll)
  * - Accessible label is customisable
  *
- * Usage in `AppLayout`:
+ * Usage in `AppLayout` (the first focusable element on the page; pass the
+ * translated `nav.skipToMain` label):
  * ```tsx
- * <SkipLink targetId="main-content" />
+ * <SkipLink targetId="main-content" label={t("skipToMain")} />
  * <header>…</header>
  * <main id="main-content" tabIndex={-1}>…</main>
  * ```
+ *
+ * Pages render inside that single `<main>`, so they must not add their own
+ * `<main>` landmark; use a `<div>` or `<section>` instead.
  */
 export const SkipLink: React.FC<SkipLinkProps> = ({
   targetId,
@@ -59,7 +63,7 @@ export const SkipLink: React.FC<SkipLinkProps> = ({
       onClick={handleClick}
       className={[
         // Hidden off-screen until focused
-        "fixed top-4 left-4 z-[9999]",
+        "fixed top-4 left-4 rtl:left-auto rtl:right-4 z-[9999]",
         "-translate-y-[200%] focus:translate-y-0",
         // Visible style when focused
         "rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-lg",

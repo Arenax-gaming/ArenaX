@@ -13,7 +13,7 @@ const PlatformAnalyticsDashboard = dynamic(
   {
     ssr: false,
     loading: () => (
-      <main className="min-h-screen bg-gray-950 p-4 text-white sm:p-6" aria-hidden="true">
+      <div className="min-h-screen bg-gray-950 p-4 text-white sm:p-6" aria-hidden="true">
         <div className="mb-6 h-6 w-48 animate-pulse rounded bg-gray-800" />
         <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
@@ -25,7 +25,7 @@ const PlatformAnalyticsDashboard = dynamic(
           <div className="h-56 animate-pulse rounded-lg bg-gray-800" />
           <div className="h-56 animate-pulse rounded-lg bg-gray-800" />
         </div>
-      </main>
+      </div>
     ),
   },
 );
