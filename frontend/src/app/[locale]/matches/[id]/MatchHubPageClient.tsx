@@ -14,6 +14,7 @@ import { useMatch } from "@/hooks/useMatches";
 import { MatchDetailView } from "@/components/match/MatchDetailView";
 import { SpectatorMode } from "@/components/match/SpectatorMode";
 import { MatchDebugOverlay } from "@/components/game/MatchDebugOverlay";
+import { NetworkQualityIndicator } from "@/components/match/NetworkQualityIndicator";
 import { StellarTransactionList } from "@/components/stellar/StellarTransactionList";
 import {
   AlertTriangle,
@@ -278,6 +279,7 @@ function MatchHubPageContent() {
         currentUserName={user?.username ?? "Spectator"}
         spectatorLimit={(match as MatchHubDetails).spectatorLimit}
         onExit={() => router.back()}
+        latencyMs={latencyMs}
       />
     );
   }
@@ -337,6 +339,11 @@ function MatchHubPageContent() {
         latencyMs={latencyMs}
         latencySamples={latencySamples}
       />
+      {(isLive || isDisputed) && (
+        <div className="fixed right-4 top-4 z-40 rounded-full border border-border bg-white/90 px-3 py-2 shadow-sm backdrop-blur">
+          <NetworkQualityIndicator latencyMs={latencyMs} />
+        </div>
+      )}
       <div aria-live="polite" aria-atomic="true" className="sr-only">
         {statusAnnouncement}
       </div>

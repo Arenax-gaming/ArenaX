@@ -10,7 +10,8 @@
  * popup intent flow otherwise.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { walletConfig } from "@/lib/wallet/config";
 import freighterApi from "@stellar/freighter-api";
 import {
   connectAlbedo,
@@ -110,4 +111,65 @@ export function useStellarWallet(): UseStellarWalletReturn {
   );
 
   return { publicKey, provider, connecting, error, connect, disconnect, signTransaction };
+}
+
+export type HorizonStreamStatus = "connecting" | "live" | "offline";
+
+export interface HorizonPaymentEvent {
+  id: string;
+  type: string;
+  from?: string;
+  to?: string;
+  amount?: string;
+  asset_code?: string;
+  asset_type?: string;
+  transaction_hash?: string;
+}
+
+/**
+ * Subscribe to the Horizon payments stream (Server-Sent Events) for a Stellar
+ * account (#1711). `onPayment` fires for each new payment touching the
+ * account; `status` reflects the stream connection so callers can render a
+ * Live / Offline indicator, and `reconnect()` re-opens a dropped stream.
+ */
+export function useHorizonAccountStream(
+  accountId: string | null | undefined,
+  onPayment: (payment: HorizonPaymentEvent) => void,
+): { status: HorizonStreamStatus; reconnect: () => void } {
+  const [status, setStatus] = useState<HorizonStreamStatus>("offline");
+  const [attempt, setAttempt] = useState(0);
+  const handlerRef = useRef(onPayment);
+  handlerRef.current = onPayment;
+
+  useEffect(() => {
+    if (!accountId || typeof EventSource === "undefined") {
+      setStatus("offline");
+      return;
+    }
+    const base = walletConfig.horizonUrl.replace(/\/$/, "");
+    const source = new EventSource(
+      `${base}/accounts/${encodeURIComponent(accountId)}/payments?cursor=now`,
+    );
+    setStatus("connecting");
+    source.onopen = () => setStatus("live");
+    source.onmessage = (event) => {
+      setStatus("live");
+      try {
+        const payment = JSON.parse(event.data as string) as HorizonPaymentEvent;
+        if (payment && payment.id) handlerRef.current(payment);
+      } catch {
+        // Horizon sends `"hello"` / keep-alive frames that are not JSON.
+      }
+    };
+    source.onerror = () => {
+      // The stream dropped. EventSource may retry on its own (onopen flips
+      // us back to "live"); until then the card shows Offline + Reconnect.
+      setStatus("offline");
+      if (source.readyState === EventSource.CLOSED) source.close();
+    };
+    return () => source.close();
+  }, [accountId, attempt]);
+
+  const reconnect = useCallback(() => setAttempt((n) => n + 1), []);
+  return { status, reconnect };
 }
