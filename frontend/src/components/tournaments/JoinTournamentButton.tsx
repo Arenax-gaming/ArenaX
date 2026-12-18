@@ -9,6 +9,15 @@ import { LogIn, CheckCircle, AlertCircle, Clock, Users, X, ShieldAlert, RefreshC
 import { useNotifications } from "@/contexts/NotificationContext";
 import { api } from "@/lib/api";
 import { handleFocusTrap, restoreFocus, announce } from "@/lib/accessibility";
+import {
+  InsufficientFundsError,
+  InsufficientFundsDetails,
+  buildTopUpUrl,
+  parseInsufficientFundsError,
+} from "@/components/wallet/InsufficientFundsError";
+
+/** sessionStorage key marking a registration to retry after a wallet top-up (#1703). */
+const pendingTopUpKey = (tournamentId: string) => `arenax:pending-join:${tournamentId}`;
 
 interface JoinTournamentButtonProps {
   tournament: Tournament;
@@ -16,7 +25,7 @@ interface JoinTournamentButtonProps {
   partyId?: string;
 }
 
-export type JoinState = "idle" | "pending" | "confirmed" | "failed" | "refunded";
+export type JoinState = "idle" | "pending" | "confirmed" | "failed" | "refunded" | "insufficient_funds";
 
 /** Per-tournament "has this browser joined?" cache entry. */
 function joinedQueryKey(tournamentId: string) {
@@ -33,6 +42,7 @@ export function JoinTournamentButton({
   const [showModal, setShowModal] = useState(false);
   const [joinState, setJoinState] = useState<JoinState>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fundsShortfall, setFundsShortfall] = useState<InsufficientFundsDetails | null>(null);
 
   // Idempotency key preserved across retries for unchanged join attempt (#31)
   const idempotencyKeyRef = useRef<string | null>(null);
@@ -58,6 +68,20 @@ export function JoinTournamentButton({
     // Resilient to payment latency (#31): UI does not claim a reservation until authoritative response confirms it.
     onError: (error) => {
       if (!mountedRef.current) return;
+
+      // Insufficient funds (#1703): inline shortfall + top-up CTA, no generic toast.
+      const funds = parseInsufficientFundsError(error, tournament.entryFee);
+      if (funds) {
+        setFundsShortfall(funds);
+        setErrorMessage(null);
+        setJoinState("insufficient_funds");
+        setShowModal(true);
+        announce(
+          `Insufficient funds. You need ${funds.shortfall} AX more to join.`,
+          "assertive",
+        );
+        return;
+      }
 
       const message =
         error instanceof Error
@@ -225,6 +249,36 @@ export function JoinTournamentButton({
     joinMutation.mutate(idempotencyKeyRef.current);
   };
 
+  const handleTopUp = () => {
+    if (!fundsShortfall) return;
+    const returnTo = `${window.location.pathname}?topup=success`;
+    sessionStorage.setItem(pendingTopUpKey(tournament.id), "1");
+    router.push(buildTopUpUrl(fundsShortfall.shortfall, returnTo));
+  };
+
+  // Auto-retry registration after returning from a successful top-up (#1703).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const key = pendingTopUpKey(tournament.id);
+    if (params.get("topup") !== "success" || !sessionStorage.getItem(key)) return;
+
+    sessionStorage.removeItem(key);
+    params.delete("topup");
+    const qs = params.toString();
+    window.history.replaceState({}, document.title, `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+
+    setShowModal(true);
+    setFundsShortfall(null);
+    setErrorMessage(null);
+    setJoinState("pending");
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = `join-${tournament.id}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    }
+    joinMutation.mutate(idempotencyKeyRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tournament.id]);
+
   const handleLoginRedirect = () => {
     router.push(`/login?redirect=/tournaments/${tournament.id}`);
   };
@@ -344,7 +398,7 @@ export function JoinTournamentButton({
                 {joinState === "confirmed" && (
                   <CheckCircle className="h-5 w-5 text-success dark:text-success/80" />
                 )}
-                {(joinState === "failed" || joinState === "refunded") && (
+                {(joinState === "failed" || joinState === "refunded" || joinState === "insufficient_funds") && (
                   <AlertCircle className="h-5 w-5 text-destructive dark:text-destructive/80" />
                 )}
                 {joinState === "idle" && (
@@ -361,6 +415,8 @@ export function JoinTournamentButton({
                           ? "Registration Refunded"
                           : joinState === "failed"
                             ? "Registration Failed"
+                            : joinState === "insufficient_funds"
+                              ? "Insufficient Funds"
                             : "Confirm Tournament Entry"}
                 </h2>
               </div>
@@ -460,6 +516,11 @@ export function JoinTournamentButton({
                 </div>
               )}
 
+              {/* Insufficient Funds State (#1703) */}
+              {joinState === "insufficient_funds" && fundsShortfall && (
+                <InsufficientFundsError details={fundsShortfall} onTopUp={handleTopUp} />
+              )}
+
               {/* Refunded State (#31) */}
               {joinState === "refunded" && (
                 <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/20 dark:text-amber-200 space-y-2" role="alert">
@@ -534,6 +595,16 @@ export function JoinTournamentButton({
 
               {joinState === "confirmed" && (
                 <Button onClick={handleClose} className="w-full min-h-[44px]">
+                  Close
+                </Button>
+              )}
+
+              {joinState === "insufficient_funds" && (
+                <Button
+                  variant="secondary"
+                  onClick={handleClose}
+                  className="w-full min-h-[44px]"
+                >
                   Close
                 </Button>
               )}

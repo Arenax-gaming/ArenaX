@@ -168,7 +168,13 @@ class ApiClient {
         message: `HTTP ${response.status}`,
         code: "REQUEST_FAILED",
       }));
-      throw new Error(errorData.message);
+      // Preserve the server error code/details so callers can branch on them
+      // (e.g. WALLET_INSUFFICIENT_FUNDS, #1703). Message is unchanged.
+      throw Object.assign(new Error(errorData.message), {
+        code: errorData.code,
+        status: response.status,
+        details: (errorData as unknown as { details?: unknown }).details,
+      });
     }
 
     const data: ApiResponse<T> = await response.json();

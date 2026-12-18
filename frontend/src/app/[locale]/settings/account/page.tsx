@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowLeft, User, Gamepad2, Bell, Lock, Accessibility, Palette, Keyboard, ShieldCheck } from "lucide-react";
 import { useSettings } from "@/hooks/useSettings";
 import { AccountSettings } from "@/components/settings/AccountSettings";
+import { LinkedAccounts } from "@/components/settings/LinkedAccounts";
 
 const navigationItems = [
   {
@@ -122,7 +123,7 @@ export default function AccountSettingsPage() {
           </div>
 
           {/* Main Content */}
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-3 space-y-8">
             <AccountSettings
               settings={settings.account}
               onUpdate={updateAccount}
@@ -130,6 +131,7 @@ export default function AccountSettingsPage() {
               isSaving={isSaving}
               getFieldError={getFieldError}
             />
+            <LinkedAccounts />
           </div>
         </div>
       </div>
