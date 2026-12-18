@@ -83,7 +83,7 @@ export function PlayerAnalyticsDashboard({ playerId }: PlayerAnalyticsDashboardP
   );
 
   return (
-    <main className="min-h-screen bg-gray-950 p-4 text-white sm:p-6">
+    <div className="min-h-screen bg-gray-950 p-4 text-white sm:p-6">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-bold">Player Analytics</h1>
         <span className="rounded-full bg-gray-800 px-3 py-1 text-xs text-gray-300">
@@ -342,7 +342,7 @@ export function PlayerAnalyticsDashboard({ playerId }: PlayerAnalyticsDashboardP
           </div>
         )}
       </section>
-    </main>
+    </div>
   );
 }
 

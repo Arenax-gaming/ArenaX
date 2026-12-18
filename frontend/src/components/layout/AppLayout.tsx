@@ -2,6 +2,7 @@
 
 import { useCallback } from "react";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { Navbar } from "@/components/layout/Navbar";
 import { MobileHeaderActions } from "@/components/layout/MobileHeaderActions";
 import { Logo } from "@/components/common/Logo";
@@ -28,6 +29,7 @@ interface AppLayoutProps {
 
 export function AppLayout({ children }: AppLayoutProps) {
   const router = useRouter();
+  const tNav = useTranslations("nav");
 
   // Handle non-help shortcut actions (navigation, etc.)
   const handleShortcutAction = useCallback(
@@ -63,11 +65,14 @@ export function AppLayout({ children }: AppLayoutProps) {
 
   return (
       <SessionTimeoutProvider>
+      {/* WCAG 2.4.1: the skip link must be the first focusable element on
+          every page, ahead of the splash screen and the offline banner's
+          retry button. */}
+      <SkipLink targetId="main-content" label={tNav("skipToMain")} />
       <NotificationBadgeEffect />
       <SplashScreen />
       <div className="min-h-screen bg-background font-sans antialiased flex flex-col">
         <OfflineBanner />
-        <SkipLink targetId="main-content" />
         <header className="sticky top-0 z-50 w-full border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
           <div className="container flex h-14 items-center justify-between">
             <Logo className="md:hidden" />
@@ -75,7 +80,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             <MobileHeaderActions />
           </div>
         </header>
-        <main id="main-content" className="container py-6 md:py-10 flex-1 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] md:pb-10" role="main">
+        <main id="main-content" tabIndex={-1} className="container focus:outline-none py-6 md:py-10 flex-1 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] md:pb-10" role="main">
           <PageTransition>{children}</PageTransition>
         </main>
         <ToastContainer />
