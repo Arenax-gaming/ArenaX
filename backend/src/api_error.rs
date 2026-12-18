@@ -109,6 +109,11 @@ pub enum ApiError {
     /// guessing whether the failure was its fault.
     #[error("Unsupported media type: {0}")]
     UnsupportedMediaType(String),
+
+    /// Another writer holds the tournament bracket write lock (#1719).
+    /// Answers 409 with code `BRACKET_LOCKED` and a `retryAfterMs` hint.
+    #[error("Tournament bracket is locked by another writer")]
+    BracketLocked { retry_after_ms: u64 },
 }
 
 // Helper methods for convenience
@@ -126,6 +131,7 @@ impl ApiError {
             ApiError::Forbidden => "FORBIDDEN",
             ApiError::NotFound => "RESOURCE_NOT_FOUND",
             ApiError::Conflict(_) => "CONFLICT",
+            ApiError::BracketLocked { .. } => "BRACKET_LOCKED",
             ApiError::DatabaseError(_) => "DATABASE_ERROR",
             ApiError::RedisError(_) => "CACHE_ERROR",
             ApiError::StellarError(_) => "STELLAR_ERROR",
@@ -149,7 +155,7 @@ impl ApiError {
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden => StatusCode::FORBIDDEN,
             ApiError::NotFound => StatusCode::NOT_FOUND,
-            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Conflict(_) | ApiError::BracketLocked { .. } => StatusCode::CONFLICT,
             // 422, not 400: the request was well-formed enough to parse — it is
             // the values that were rejected.
             ApiError::ValidationError(_) | ApiError::ValidationFailed(_) => {
@@ -247,6 +253,16 @@ impl ResponseError for ApiError {
             );
         }
 
+        if let ApiError::BracketLocked { retry_after_ms } = self {
+            return HttpResponse::build(actix_web::http::StatusCode::CONFLICT).json(
+                serde_json::json!({
+                    "error": self.to_string(),
+                    "code": "BRACKET_LOCKED",
+                    "retryAfterMs": retry_after_ms,
+                }),
+            );
+        }
+
         let (status, message) = match self {
             ApiError::InternalServerError(_) => (
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -257,7 +273,9 @@ impl ResponseError for ApiError {
             ApiError::Forbidden => (actix_web::http::StatusCode::FORBIDDEN, self.to_string()),
             ApiError::PlayerSuspended => (actix_web::http::StatusCode::FORBIDDEN, self.to_string()),
             ApiError::NotFound => (actix_web::http::StatusCode::NOT_FOUND, self.to_string()),
-            ApiError::Conflict(_) => (actix_web::http::StatusCode::CONFLICT, self.to_string()),
+            ApiError::Conflict(_) | ApiError::BracketLocked { .. } => {
+                (actix_web::http::StatusCode::CONFLICT, self.to_string())
+            }
             ApiError::DatabaseError(_) => (
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Database error".to_string(),

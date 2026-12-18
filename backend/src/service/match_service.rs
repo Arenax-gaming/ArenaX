@@ -223,7 +223,7 @@ impl MatchService {
         &self,
         match_id: Uuid,
         user_id: Uuid,
-        request: ReportScoreRequest,
+        mut request: ReportScoreRequest,
     ) -> Result<MatchScore, ApiError> {
         // Anti-spam: log and gate before any other validation.
         // enforce_report_rate_limit inserts an attempt record first, then checks
@@ -232,6 +232,11 @@ impl MatchService {
 
         // FSM + eligibility validation
         let match_record = self.get_match_by_id(match_id).await?;
+
+        // Normalise raw scores with the game type's rounding rule before validation.
+        self.apply_score_rounding(&match_record, user_id, &mut request)
+            .await?;
+
         self.validate_score_report(&match_record, user_id).await?;
 
         // Create score record — includes opponent_score for conflict detection
@@ -748,6 +753,54 @@ impl MatchService {
             .await
             .map_err(|e| ApiError::database_error(e))?
             .ok_or(ApiError::not_found("Match not found".to_string()))
+    }
+
+    /// Load the rounding rule for a game type from the `match_score_rounding`
+    /// feature flag. A missing/disabled flag or unconfigured game uses `round`.
+    async fn score_rounding_rule(
+        &self,
+        game_type: &str,
+    ) -> crate::validators::score_rounding::ScoreRoundingRule {
+        use crate::validators::score_rounding::{ScoreRoundingRule, SCORE_ROUNDING_FLAG_KEY};
+        let flags = crate::service::feature_flags::FeatureFlagService::new(self.db_pool.clone());
+        match flags.get_flag(SCORE_ROUNDING_FLAG_KEY).await {
+            Ok(flag) if flag.enabled => {
+                ScoreRoundingRule::from_flag_metadata(&flag.metadata, game_type)
+            }
+            _ => ScoreRoundingRule::default(),
+        }
+    }
+
+    /// Round `raw_score` / `raw_opponent_score` (if supplied) into the integer
+    /// score fields, logging original and rounded values for auditability.
+    async fn apply_score_rounding(
+        &self,
+        match_record: &Match,
+        user_id: Uuid,
+        request: &mut ReportScoreRequest,
+    ) -> Result<(), ApiError> {
+        use crate::validators::score_rounding::round_score;
+        let rule = self.score_rounding_rule(&match_record.game_mode).await;
+
+        if let Some(raw) = request.raw_score {
+            request.score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+        if let Some(raw) = request.raw_opponent_score {
+            request.opponent_score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+
+        tracing::info!(
+            match_id = %match_record.id,
+            player_id = %user_id,
+            game_type = %match_record.game_mode,
+            rounding_rule = rule.as_str(),
+            original_score = ?request.raw_score,
+            rounded_score = request.score,
+            original_opponent_score = ?request.raw_opponent_score,
+            rounded_opponent_score = request.opponent_score,
+            "match score rounding applied"
+        );
+        Ok(())
     }
 
     async fn validate_score_report(

@@ -43,6 +43,11 @@ pub struct ReportScoreBody {
     pub opponent_score: i32,
     pub proof_url: Option<String>,
     pub telemetry_data: Option<String>,
+    /// Optional unrounded scores from the game integration.
+    #[serde(default)]
+    pub raw_score: Option<f64>,
+    #[serde(default)]
+    pub raw_opponent_score: Option<f64>,
 }
 
 /// Body for `POST /api/matches/{id}/disputes`.
@@ -197,6 +202,8 @@ pub async fn report_score(
         opponent_score: body.opponent_score,
         proof_url: body.proof_url.clone(),
         telemetry_data: body.telemetry_data.clone(),
+        raw_score: body.raw_score,
+        raw_opponent_score: body.raw_opponent_score,
     };
 
     let score = service

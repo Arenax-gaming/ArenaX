@@ -84,6 +84,7 @@ export enum CollaborationEventType {
   LEADER_CHANGED = "leader_changed",
   COVIEW_POSITION = "coview_position",
   DASHBOARD_UPDATE = "dashboard_update",
+  SYNC_LIVE = "sync:live",
 }
 
 export interface CollaborationUser {
@@ -146,7 +147,15 @@ export interface DashboardUpdateEvent extends CollaborationEventBase {
   widgetData: unknown;
 }
 
+/** Ask co-spectators in the same session to jump to the live position. */
+export interface SyncLiveEvent extends CollaborationEventBase {
+  type: CollaborationEventType.SYNC_LIVE;
+  /** Timestamp of the live event the sender synced to */
+  liveTimestamp: number;
+}
+
 export type CollaborationEvent =
+  | SyncLiveEvent
   | UserJoinedEvent
   | UserLeftEvent
   | CoviewPositionEvent

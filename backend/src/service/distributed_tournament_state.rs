@@ -62,6 +62,8 @@ struct LockRecord {
 
 struct MemoryStore {
     locks: HashMap<Uuid, LockRecord>,
+    /// Bracket write locks (#1719): token and expiry per tournament.
+    bracket_locks: HashMap<Uuid, (String, Instant)>,
     states: HashMap<Uuid, TournamentSnapshot>,
     fence: u64,
 }
@@ -235,6 +237,7 @@ impl TournamentStateBackend {
         Self {
             inner: Backend::Memory(Arc::new(Mutex::new(MemoryStore {
                 locks: HashMap::new(),
+                bracket_locks: HashMap::new(),
                 states: HashMap::new(),
                 fence: 0,
             }))),
@@ -425,6 +428,133 @@ impl TournamentStateBackend {
     }
 }
 
+// ─── Bracket write lock (#1719) ──────────────────────────────────────────────
+
+/// TTL of the bracket write lock. A holder that dies without releasing only
+/// blocks bracket writes until this expires.
+pub const BRACKET_LOCK_TTL: Duration = Duration::from_secs(10);
+
+/// Hint returned when the remaining TTL of a held lock cannot be read.
+const DEFAULT_RETRY_AFTER_MS: u64 = 250;
+
+const BRACKET_RELEASE_SCRIPT: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"#;
+
+/// Proof of holding `bracket:{tournament_id}:write_lock`.
+#[derive(Debug, Clone)]
+pub struct BracketLock {
+    pub tournament_id: Uuid,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BracketLockError {
+    /// Another writer holds the lock; retry after roughly this many ms.
+    Locked { retry_after_ms: u64 },
+    Redis(String),
+}
+
+pub fn bracket_lock_key(id: Uuid) -> String {
+    format!("bracket:{id}:write_lock")
+}
+
+impl TournamentStateBackend {
+    /// Acquire the bracket write lock (`SET NX PX`). Expired locks are taken
+    /// over, so a stale holder never blocks bracket updates permanently.
+    pub async fn acquire_bracket_lock(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<BracketLock, BracketLockError> {
+        self.acquire_bracket_lock_at(tournament_id, BRACKET_LOCK_TTL, Instant::now())
+            .await
+    }
+
+    pub async fn acquire_bracket_lock_at(
+        &self,
+        tournament_id: Uuid,
+        ttl: Duration,
+        now: Instant,
+    ) -> Result<BracketLock, BracketLockError> {
+        let token = Uuid::new_v4().to_string();
+        match &self.inner {
+            Backend::Memory(store) => {
+                let mut store = store.lock().expect("tournament state");
+                if let Some((_, expires_at)) = store.bracket_locks.get(&tournament_id) {
+                    if *expires_at > now {
+                        let remaining = expires_at.duration_since(now).as_millis() as u64;
+                        return Err(BracketLockError::Locked {
+                            retry_after_ms: remaining.max(1),
+                        });
+                    }
+                }
+                store
+                    .bracket_locks
+                    .insert(tournament_id, (token.clone(), now + ttl));
+                Ok(BracketLock { tournament_id, token })
+            }
+            Backend::Redis(conn) => {
+                let mut conn = conn.clone();
+                let key = bracket_lock_key(tournament_id);
+                let acquired: Option<String> = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(&token)
+                    .arg("NX")
+                    .arg("PX")
+                    .arg(ttl.as_millis() as u64)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(|e| BracketLockError::Redis(e.to_string()))?;
+                if acquired.is_some() {
+                    return Ok(BracketLock { tournament_id, token });
+                }
+                let pttl: i64 = redis::cmd("PTTL")
+                    .arg(&key)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(-2);
+                let retry_after_ms = if pttl > 0 {
+                    pttl as u64
+                } else {
+                    DEFAULT_RETRY_AFTER_MS
+                };
+                Err(BracketLockError::Locked { retry_after_ms })
+            }
+        }
+    }
+
+    /// Release the bracket lock only if it is still ours (compare-and-delete).
+    pub async fn release_bracket_lock(&self, lock: &BracketLock) -> Result<bool, BracketLockError> {
+        match &self.inner {
+            Backend::Memory(store) => {
+                let mut store = store.lock().expect("tournament state");
+                match store.bracket_locks.get(&lock.tournament_id) {
+                    Some((token, _)) if *token == lock.token => {
+                        store.bracket_locks.remove(&lock.tournament_id);
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            Backend::Redis(conn) => {
+                let mut conn = conn.clone();
+                let n: i64 = redis::cmd("EVAL")
+                    .arg(BRACKET_RELEASE_SCRIPT)
+                    .arg(1)
+                    .arg(bracket_lock_key(lock.tournament_id))
+                    .arg(&lock.token)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(|e| BracketLockError::Redis(e.to_string()))?;
+                Ok(n == 1)
+            }
+        }
+    }
+}
+
 fn lock_key(id: Uuid) -> String {
     format!("tournament:{id}:lock")
 }
@@ -447,6 +577,28 @@ fn writer_key(id: Uuid) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bracket_lock_serializes_writers_and_expires() {
+        let backend = TournamentStateBackend::memory();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        let ttl = Duration::from_millis(500);
+        let first = backend.acquire_bracket_lock_at(id, ttl, now).await.unwrap();
+        match backend.acquire_bracket_lock_at(id, ttl, now).await {
+            Err(BracketLockError::Locked { retry_after_ms }) => assert!(retry_after_ms > 0),
+            other => panic!("expected Locked, got {other:?}"),
+        }
+        // A stale (expired) lock is taken over.
+        let second = backend
+            .acquire_bracket_lock_at(id, ttl, now + Duration::from_millis(600))
+            .await
+            .unwrap();
+        // The first holder can no longer release the new holder's lock.
+        assert!(!backend.release_bracket_lock(&first).await.unwrap());
+        assert!(backend.release_bracket_lock(&second).await.unwrap());
+        assert!(backend.acquire_bracket_lock(id).await.is_ok());
+    }
 
     fn at(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)

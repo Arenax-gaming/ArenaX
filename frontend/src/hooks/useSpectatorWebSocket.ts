@@ -35,6 +35,9 @@ import type { BracketMatch } from "@/types/bracket";
 
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const MAX_CHAT_MESSAGES = 200;
+/** Buffered updates are played back one per tick so late joiners trail live. */
+const PLAYBACK_TICK_MS = 250;
+const MAX_BUFFERED_UPDATES = 500;
 
 // ─── Hook options & return shape ─────────────────────────────────────────────
 
@@ -65,6 +68,12 @@ export interface UseSpectatorWebSocketReturn {
   reconnect: () => void;
   /** Human-readable error string when connection fails permanently */
   connectionError: string | null;
+  /** Number of received updates not yet played back */
+  bufferedCount: number;
+  /** True when the displayed update is the newest one received */
+  isAtLive: boolean;
+  /** Discard buffered updates behind live and jump to the live position */
+  syncToLive: () => void;
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -81,6 +90,8 @@ export function useSpectatorWebSocket({
   const [chatMessages, setChatMessages] = useState<SpectatorChatMessage[]>([]);
   const [spectatorCount, setSpectatorCount] = useState(0);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const bufferRef = useRef<SpectatorUpdate[]>([]);
+  const [bufferedCount, setBufferedCount] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -185,9 +196,14 @@ export function useSpectatorWebSocket({
             eventMessage: data.eventMessage as string | undefined,
             timestamp: (data.timestamp as number) ?? Date.now(),
           };
-          setLastUpdate(update);
+          // Queue the update; the playback loop applies it in order.
+          const buffer = bufferRef.current;
+          buffer.push(update);
+          if (buffer.length > MAX_BUFFERED_UPDATES) {
+            buffer.splice(0, buffer.length - MAX_BUFFERED_UPDATES);
+          }
+          setBufferedCount(buffer.length);
           setSpectatorCount(update.spectatorCount);
-          onMatchUpdateRef.current?.(update);
           return;
         }
 
@@ -334,6 +350,28 @@ export function useSpectatorWebSocket({
     [],
   );
 
+  // ── Buffered playback ────────────────────────────────────────────────────
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const next = bufferRef.current.shift();
+      if (!next) return;
+      setBufferedCount(bufferRef.current.length);
+      setLastUpdate(next);
+      onMatchUpdateRef.current?.(next);
+    }, PLAYBACK_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  const syncToLive = useCallback(() => {
+    const buffer = bufferRef.current;
+    if (buffer.length === 0) return;
+    const live = buffer[buffer.length - 1];
+    bufferRef.current = [];
+    setBufferedCount(0);
+    setLastUpdate(live);
+    onMatchUpdateRef.current?.(live);
+  }, []);
+
   return {
     connectionStatus,
     isConnected: connectionStatus === "connected",
@@ -343,5 +381,8 @@ export function useSpectatorWebSocket({
     sendChatMessage,
     reconnect,
     connectionError,
+    bufferedCount,
+    isAtLive: bufferedCount === 0,
+    syncToLive,
   };
 }
