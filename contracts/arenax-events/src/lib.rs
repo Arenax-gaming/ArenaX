@@ -33,6 +33,7 @@ pub mod event_subscriptions;
 pub mod governance;
 pub mod guard;
 pub mod identity;
+pub mod index;
 pub mod match_contract;
 pub mod match_lifecycle;
 pub mod player_reputation;

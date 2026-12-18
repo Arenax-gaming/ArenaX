@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { OptimisedImage } from '@/components/atoms/OptimisedImage';
 import Link from 'next/link';
 import { PublicProfile } from '../../types/profile';
+import { PlayerReputationBadge } from './ReputationBadge';
 import { Button } from '../ui/Button';
 import { Card, CardContent } from '../ui/Card';
 import { 
@@ -163,6 +164,7 @@ export function ProfileHeader({
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 mb-3">
                 <h1 className="text-3xl font-bold truncate">{user.username}</h1>
                 <div className="flex items-center gap-2">
+                  <PlayerReputationBadge userId={user.id} />
                   <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${eloTier.color} bg-current/10`}>
                     <Trophy className="h-3 w-3 mr-1" />
                     {eloTier.tier}

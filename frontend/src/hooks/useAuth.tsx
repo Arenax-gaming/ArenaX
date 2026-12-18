@@ -9,9 +9,9 @@ import {
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AuthUser, LoginRequest, RegisterRequest } from "@/types";
-import { api } from "@/lib/api";
+import { api, type AuthSession } from "@/lib/api";
 import { AuthApiError, REGISTER_ERROR_MAP } from "@/lib/authErrors";
 
 // ---------------------------------------------------------------------------
@@ -423,3 +423,65 @@ export const AuthProvider = ({
     </AuthContext.Provider>
   );
 };
+
+// ---------------------------------------------------------------------------
+// Cross-device session management (#1705)
+// ---------------------------------------------------------------------------
+
+export const AUTH_SESSIONS_QUERY_KEY = ["auth", "sessions"] as const;
+
+/**
+ * Lists the user's active sessions and exposes remote-logout actions.
+ * Revocations remove sessions from the cached list optimistically and roll
+ * back if the API call fails.
+ */
+export function useAuthSessions() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+
+  const sessionsQuery = useQuery<AuthSession[]>({
+    queryKey: AUTH_SESSIONS_QUERY_KEY,
+    queryFn: () => api.getSessions(),
+    enabled: !!user,
+    staleTime: 30_000,
+  });
+
+  const optimistic = async (keep: (s: AuthSession) => boolean) => {
+    await queryClient.cancelQueries({ queryKey: AUTH_SESSIONS_QUERY_KEY });
+    const previous = queryClient.getQueryData<AuthSession[]>(AUTH_SESSIONS_QUERY_KEY);
+    queryClient.setQueryData<AuthSession[]>(AUTH_SESSIONS_QUERY_KEY, (old) =>
+      (old ?? []).filter(keep),
+    );
+    return { previous };
+  };
+
+  const rollback = (_e: unknown, _v: unknown, ctx?: { previous?: AuthSession[] }) => {
+    if (ctx?.previous) queryClient.setQueryData(AUTH_SESSIONS_QUERY_KEY, ctx.previous);
+  };
+
+  const settle = () =>
+    queryClient.invalidateQueries({ queryKey: AUTH_SESSIONS_QUERY_KEY });
+
+  const revokeSession = useMutation({
+    mutationFn: (sessionId: string) => api.revokeSession(sessionId),
+    onMutate: (sessionId: string) => optimistic((s) => s.id !== sessionId),
+    onError: rollback,
+    onSettled: settle,
+  });
+
+  const revokeOtherSessions = useMutation({
+    mutationFn: () => api.revokeOtherSessions(),
+    onMutate: () => optimistic((s) => s.is_current),
+    onError: rollback,
+    onSettled: settle,
+  });
+
+  return {
+    sessions: sessionsQuery.data ?? [],
+    isLoading: sessionsQuery.isLoading,
+    error: sessionsQuery.error as Error | null,
+    revokeSession: revokeSession.mutateAsync,
+    revokeOtherSessions: revokeOtherSessions.mutateAsync,
+    isRevoking: revokeSession.isPending || revokeOtherSessions.isPending,
+  };
+}

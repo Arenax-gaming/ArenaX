@@ -23,7 +23,70 @@ import MatchmakingQueue from "@/components/game/MatchmakingQueue";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useNavigationGuard } from "@/hooks/useNavigationGuard";
 import { VoiceChatPermissionGate } from "@/components/match/VoiceChatPermissionGate";
-import type { VoiceChatPermissionStatus } from "@/hooks/useMatches";
+import {
+  formatQueueDuration,
+  useAnimatedNumber,
+  useQueueSearchStatus,
+  type VoiceChatPermissionStatus,
+} from "@/hooks/useMatches";
+import { useQueueStatsWebSocket } from "@/hooks/useMatchWebSocket";
+
+/** Live queue depth / position / ETA fed by `queue:stats` WebSocket events (#1706). */
+export function QueueStatsPanel({ gameMode, active }: { gameMode: string; active: boolean }) {
+  const { stats, isConnected, isReconnecting } = useQueueStatsWebSocket({
+    gameMode,
+    enabled: active,
+  });
+  const eta = stats ? stats.averageWaitSeconds : null;
+  const animatedEta = useAnimatedNumber(eta ?? 0);
+  const { elapsedSeconds, stillSearching } = useQueueSearchStatus(eta, active);
+
+  return (
+    <div
+      className="mb-4 rounded-lg border border-border bg-surface/50 p-4 text-sm"
+      aria-live="polite"
+      data-testid="queue-stats"
+    >
+      {isReconnecting || (!isConnected && stats) ? (
+        <p className="text-warning font-medium" role="status">
+          Reconnecting...
+        </p>
+      ) : !stats ? (
+        <p className="text-muted-foreground">Connecting to queue...</p>
+      ) : null}
+
+      {stats && (
+        <dl className="grid grid-cols-3 gap-3 text-center mt-1">
+          <div>
+            <dt className="text-xs text-muted-foreground">Searching</dt>
+            <dd className="text-lg font-semibold">
+              {stats.playersSearching} {stats.playersSearching === 1 ? "player" : "players"}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Your position</dt>
+            <dd className="text-lg font-semibold">
+              {stats.position !== null ? `#${stats.position}` : "--"}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Est. wait</dt>
+            <dd className="text-lg font-semibold tabular-nums">
+              {formatQueueDuration(animatedEta)}
+            </dd>
+          </div>
+        </dl>
+      )}
+
+      <p className="mt-2 text-xs text-muted-foreground text-center">
+        Waiting {formatQueueDuration(elapsedSeconds)}
+        {stillSearching && (
+          <span className="ml-2 font-medium text-foreground">Still searching...</span>
+        )}
+      </p>
+    </div>
+  );
+}
 
 export type MatchQueueStatus = "queueing" | "in-match" | "ended";
 
@@ -113,11 +176,14 @@ export function MatchQueueView({
           {children}
         </>
       ) : (
+        <>
+        <QueueStatsPanel gameMode={gameMode} active={active && status === "queueing"} />
         <MatchmakingQueue
           gameMode={gameMode}
           onCancel={() => setConfirmingCancel(true)}
           onMatchFound={handleMatchFound}
         />
+        </>
       )}
 
       <ConfirmDialog
