@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import {
   Hash,
   TrendingUp,
@@ -311,7 +311,7 @@ export default function CommunityPage() {
                   <span className="text-xs font-bold text-muted-foreground w-5 text-center">
                     {index === 0 ? "🥇" : index === 1 ? "🥈" : "🥉"}
                   </span>
-                  <Image
+                  <OptimisedImage variant="avatar"
                     src={user.avatar}
                     alt={user.username}
                     width={32}

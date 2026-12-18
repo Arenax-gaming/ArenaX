@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import {
   Card,
   CardContent,
@@ -325,7 +325,7 @@ export function PlayerComparison({
               <div className="flex flex-col sm:flex-row items-center gap-3 text-center sm:text-left">
                 <div className="relative h-14 w-14 rounded-full border-2 border-primary/20 overflow-hidden bg-muted flex items-center justify-center shrink-0">
                   {effectivePlayer1.avatar ? (
-                    <Image
+                    <OptimisedImage variant="avatar"
                       src={effectivePlayer1.avatar}
                       alt={effectivePlayer1.username ?? "Player 1"}
                       fill
@@ -358,7 +358,7 @@ export function PlayerComparison({
               <div className="flex flex-col sm:flex-row-reverse items-center gap-3 text-center sm:text-right">
                 <div className="relative h-14 w-14 rounded-full border-2 border-primary/20 overflow-hidden bg-muted flex items-center justify-center shrink-0">
                   {opponentAvatar ? (
-                    <Image
+                    <OptimisedImage variant="avatar"
                       src={opponentAvatar}
                       alt={opponentUsername}
                       fill

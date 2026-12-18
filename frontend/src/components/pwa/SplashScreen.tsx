@@ -12,7 +12,7 @@
  */
 
 import { useEffect, useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 
 const SESSION_KEY = "arenax-splash-shown";
@@ -70,7 +70,7 @@ export function SplashScreen() {
         leaving ? "opacity-0" : "opacity-100",
       ].join(" ")}
     >
-      <Image
+      <OptimisedImage
         src="/icons/icon-512x512.png"
         alt=""
         width={96}

@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import NextImage from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { Trophy, TrendingUp, TrendingDown } from "lucide-react";
 import { RankChange } from "./RankChange";
 
@@ -55,7 +55,7 @@ export const PlayerRankCard: React.FC<PlayerRankCardProps> = ({
       <div className="flex items-start justify-between mb-4">
         <div className="flex items-center gap-4">
           {avatar && (
-            <NextImage
+            <OptimisedImage variant="avatar"
               src={avatar}
               alt={username}
               width={64}

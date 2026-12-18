@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import {
   Heart,
   MessageCircle,
@@ -253,7 +253,7 @@ export function CommunityFeed({
             <div className="mb-3 rounded-lg overflow-hidden">
               {post.media.map((media, index) => (
                 <div key={index} className="relative w-full h-auto max-h-[400px]">
-                  <Image
+                  <OptimisedImage
                     src={media.url}
                     alt={post.content.slice(0, 50) || "Post media"}
                     width={800}

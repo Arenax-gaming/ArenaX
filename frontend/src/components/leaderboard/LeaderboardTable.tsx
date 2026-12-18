@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, CSSProperties } from 'react';
-import Image from 'next/image';
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { ChevronUp, ChevronDown } from 'lucide-react';
 import { FixedSizeList, ListChildComponentProps } from 'react-window';
 import { useVirtualScrollAnalytics } from '@/hooks/useVirtualScrollAnalytics';
@@ -84,7 +84,7 @@ function LeaderboardRow({
       {/* Player */}
       <div className="flex-1 flex items-center gap-3 px-4 py-2 min-w-0">
         {entry.avatar ? (
-          <Image
+          <OptimisedImage variant="avatar"
             src={entry.avatar}
             alt={entry.username}
             width={32}

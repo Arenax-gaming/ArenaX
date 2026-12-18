@@ -567,6 +567,11 @@ async fn main() -> io::Result<()> {
                     // Auth endpoints (login, register, refresh are rate-limited strictly)
                     .configure(crate::http::auth_handler::configure_routes)
                     .configure(crate::http::users::configure_routes)
+                    // Achievement leaderboard — Issue #1716
+                    .route(
+                        "/achievements/leaderboard",
+                        web::get().to(crate::http::achievement_handler::get_achievement_leaderboard),
+                    )
                     .route(
                         "/notifications",
                         web::get().to(crate::http::notification_handler::get_notifications),

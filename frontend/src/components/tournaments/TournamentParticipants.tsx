@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import { Tournament } from "@/types/tournament";
 import { Card } from "@/components/ui/Card";
 import { Users, Trophy, Zap } from "lucide-react";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 // Fixed palette — full class names kept as literals so Tailwind JIT includes them.
 export const AVATAR_COLORS = [
@@ -56,9 +57,12 @@ export function ParticipantAvatar({ username, avatarUrl }: ParticipantAvatarProp
 
   if (hasUrl && !imgFailed) {
     return (
-      <img
+      <OptimisedImage
+        variant="avatar"
         src={avatarUrl!}
         alt={username}
+        width={32}
+        height={32}
         className="h-8 w-8 rounded-full object-cover flex-shrink-0"
         onError={() => setImgFailed(true)}
       />

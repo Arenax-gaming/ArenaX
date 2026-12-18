@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import Image from 'next/image';
+import { OptimisedImage } from '@/components/atoms/OptimisedImage';
 import Link from 'next/link';
 import { PublicProfile } from '../../types/profile';
 import { Button } from '../ui/Button';
@@ -128,7 +128,8 @@ export function ProfileHeader({
           <div className="absolute -top-16 left-6">
             <div className="relative">
               {user.avatar ? (
-                <Image
+                <OptimisedImage
+                  variant="avatar"
                   src={user.avatar}
                   alt={`${user.username}'s avatar`}
                   width={128}

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { EloChart } from "@/components/profile/EloChart";
@@ -216,7 +216,7 @@ export default function ProfilePage() {
           <div className="relative group">
             <div className="h-32 w-32 rounded-full border-4 border-primary/10 overflow-hidden bg-muted flex items-center justify-center transform group-hover:scale-105 transition-transform duration-300">
               {user.avatar ? (
-                <Image src={user.avatar} alt={user.username} fill className="object-cover" unoptimized />
+                <OptimisedImage variant="avatar" src={user.avatar} alt={user.username} fill className="object-cover" unoptimized />
               ) : (
                 <span className="text-4xl font-bold text-muted-foreground">
                   {user.username.charAt(0)}

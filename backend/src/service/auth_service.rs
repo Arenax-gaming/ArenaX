@@ -234,9 +234,15 @@ impl AuthService {
         // answer rides in the token so middleware does not query per request
         // (#1531).
         let suspended = self.is_suspended(user.id).await?;
+        // Bind the session to the login device when the client sent a
+        // fingerprint (#1717); the auth middleware enforces the binding.
+        let device_id = request
+            .device_fingerprint
+            .as_deref()
+            .and_then(crate::auth::device_service::device_id_from_fingerprint);
         let token_pair = self
             .jwt_service
-            .generate_token_pair(user.id, roles, None, suspended)
+            .generate_token_pair(user.id, roles, device_id, suspended)
             .await
             .map_err(|e| ApiError::internal_error(format!("Token generation failed: {}", e)))?;
 

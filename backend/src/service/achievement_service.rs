@@ -4,8 +4,76 @@ use crate::models::{
     AchievementStats, AchievementUnlockedEvent,
 };
 use chrono::Utc;
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// How long a computed achievement leaderboard page is cached in Redis (#1716).
+pub const ACHIEVEMENT_LEADERBOARD_CACHE_TTL_SECS: u64 = 300;
+pub const ACHIEVEMENT_LEADERBOARD_DEFAULT_LIMIT: i64 = 50;
+pub const ACHIEVEMENT_LEADERBOARD_MAX_LIMIT: i64 = 100;
+
+/// One ranked player on the achievement leaderboard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AchievementLeaderboardEntry {
+    pub rank: i64,
+    pub user_id: Uuid,
+    pub username: String,
+    pub total_points: i64,
+    pub achievement_count: i64,
+}
+
+/// A cursor-paginated page of the achievement leaderboard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AchievementLeaderboardPage {
+    pub category: Option<String>,
+    pub entries: Vec<AchievementLeaderboardEntry>,
+    /// Opaque cursor for the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// Keyset position `(total_points, user_id)` of the last row of a page.
+/// Encoded as `"<points>_<uuid>"`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaderboardCursor {
+    pub total_points: i64,
+    pub user_id: Uuid,
+}
+
+impl LeaderboardCursor {
+    pub fn encode(&self) -> String {
+        format!("{}_{}", self.total_points, self.user_id)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, ApiError> {
+        let (points, id) = raw
+            .split_once('_')
+            .ok_or_else(|| ApiError::BadRequest("invalid cursor".into()))?;
+        Ok(Self {
+            total_points: points
+                .parse()
+                .map_err(|_| ApiError::BadRequest("invalid cursor".into()))?,
+            user_id: Uuid::parse_str(id)
+                .map_err(|_| ApiError::BadRequest("invalid cursor".into()))?,
+        })
+    }
+}
+
+/// Redis key for one leaderboard page.
+pub fn achievement_leaderboard_cache_key(
+    category: Option<&str>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> String {
+    format!(
+        "achievements:leaderboard:{}:{}:{}",
+        category.unwrap_or("all"),
+        cursor.unwrap_or("start"),
+        limit
+    )
+}
 
 pub struct AchievementService {
     db_pool: PgPool,
@@ -272,6 +340,132 @@ impl AchievementService {
         })
     }
 
+    /// Ranks players by total unlocked achievement points (#1716).
+    ///
+    /// `category` restricts both the points and the eligible players to
+    /// achievements in that category, so players with nothing unlocked in it
+    /// are excluded. Pagination is keyset-based on `(total_points DESC,
+    /// user_id ASC)`; ranks use SQL `RANK()` so ties share a rank. Pages are
+    /// cached in Redis for five minutes when a connection is supplied; cache
+    /// failures fall back to the database.
+    pub async fn get_achievement_leaderboard(
+        &self,
+        redis: Option<&ConnectionManager>,
+        category: Option<String>,
+        cursor: Option<String>,
+        limit: Option<i64>,
+    ) -> Result<AchievementLeaderboardPage, ApiError> {
+        let category = category
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let cursor_raw = cursor.filter(|c| !c.is_empty());
+        let after = cursor_raw
+            .as_deref()
+            .map(LeaderboardCursor::decode)
+            .transpose()?;
+        let limit = limit
+            .unwrap_or(ACHIEVEMENT_LEADERBOARD_DEFAULT_LIMIT)
+            .clamp(1, ACHIEVEMENT_LEADERBOARD_MAX_LIMIT);
+
+        let cache_key = achievement_leaderboard_cache_key(
+            category.as_deref(),
+            cursor_raw.as_deref(),
+            limit,
+        );
+
+        if let Some(redis) = redis {
+            let mut conn = redis.clone();
+            if let Ok(Some(cached)) = conn.get::<_, Option<String>>(&cache_key).await {
+                if let Ok(page) = serde_json::from_str::<AchievementLeaderboardPage>(&cached) {
+                    return Ok(page);
+                }
+            }
+        }
+
+        // Fetch one extra row to know whether another page exists.
+        let rows = sqlx::query_as::<_, (Uuid, String, i64, i64, i64)>(
+            r#"
+            WITH totals AS (
+                SELECT pa.user_id,
+                       u.username,
+                       COALESCE(SUM(a.points), 0)::BIGINT AS total_points,
+                       COUNT(*)::BIGINT AS achievement_count
+                FROM player_achievements pa
+                JOIN achievements a ON a.id = pa.achievement_id
+                JOIN users u ON u.id = pa.user_id
+                WHERE pa.is_unlocked = true
+                  AND ($1::TEXT IS NULL OR a.category = $1)
+                GROUP BY pa.user_id, u.username
+            ),
+            ranked AS (
+                SELECT user_id, username, total_points, achievement_count,
+                       RANK() OVER (ORDER BY total_points DESC)::BIGINT AS rank
+                FROM totals
+            )
+            SELECT user_id, username, total_points, achievement_count, rank
+            FROM ranked
+            WHERE $2::BIGINT IS NULL
+               OR total_points < $2
+               OR (total_points = $2 AND user_id > $3)
+            ORDER BY total_points DESC, user_id ASC
+            LIMIT $4
+            "#,
+        )
+        .bind(category.as_deref())
+        .bind(after.map(|c| c.total_points))
+        .bind(after.map(|c| c.user_id))
+        .bind(limit + 1)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(ApiError::DatabaseError)?;
+
+        let has_more = rows.len() as i64 > limit;
+        let entries: Vec<AchievementLeaderboardEntry> = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(
+                |(user_id, username, total_points, achievement_count, rank)| {
+                    AchievementLeaderboardEntry {
+                        rank,
+                        user_id,
+                        username,
+                        total_points,
+                        achievement_count,
+                    }
+                },
+            )
+            .collect();
+
+        let next_cursor = if has_more {
+            entries.last().map(|e| {
+                LeaderboardCursor {
+                    total_points: e.total_points,
+                    user_id: e.user_id,
+                }
+                .encode()
+            })
+        } else {
+            None
+        };
+
+        let page = AchievementLeaderboardPage {
+            category,
+            entries,
+            next_cursor,
+        };
+
+        if let Some(redis) = redis {
+            if let Ok(json) = serde_json::to_string(&page) {
+                let mut conn = redis.clone();
+                let _: Result<(), _> = conn
+                    .set_ex(&cache_key, json, ACHIEVEMENT_LEADERBOARD_CACHE_TTL_SECS)
+                    .await;
+            }
+        }
+
+        Ok(page)
+    }
+
     /// Generate shareable achievement content
     pub async fn generate_share_content(
         &self,
@@ -302,5 +496,38 @@ impl AchievementService {
         );
 
         Ok((share_url, share_text))
+    }
+}
+
+#[cfg(test)]
+mod leaderboard_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips() {
+        let c = LeaderboardCursor {
+            total_points: 1250,
+            user_id: Uuid::new_v4(),
+        };
+        assert_eq!(LeaderboardCursor::decode(&c.encode()).unwrap(), c);
+    }
+
+    #[test]
+    fn cursor_rejects_garbage() {
+        assert!(LeaderboardCursor::decode("nope").is_err());
+        assert!(LeaderboardCursor::decode("x_00000000-0000-0000-0000-000000000000").is_err());
+        assert!(LeaderboardCursor::decode("10_not-a-uuid").is_err());
+    }
+
+    #[test]
+    fn cache_key_varies_by_category_and_cursor() {
+        assert_eq!(
+            achievement_leaderboard_cache_key(None, None, 50),
+            "achievements:leaderboard:all:start:50"
+        );
+        assert_ne!(
+            achievement_leaderboard_cache_key(Some("combat"), None, 50),
+            achievement_leaderboard_cache_key(Some("social"), None, 50)
+        );
     }
 }

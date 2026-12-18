@@ -1,13 +1,13 @@
 "use client";
 
 import React from "react";
-import Image from "next/image";
 import { Tournament, TournamentStatus } from "@/types/tournament";
 import { getTournamentBannerUrl } from "@/lib/tournamentImageSizes";
 import { Card } from "@/components/ui/Card";
 import { Trophy, Users, Calendar, Zap } from "lucide-react";
 import { TournamentShareButton } from "@/components/tournaments/TournamentShareButton";
 import { getPrimarySponsor } from "@/components/sponsors/TournamentSponsorBadges";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 interface TournamentHeaderProps {
   tournament: Tournament;
@@ -77,7 +77,7 @@ export function TournamentHeader({ tournament, bannerSizes }: TournamentHeaderPr
   return (
     <Card className="border-0 shadow-none p-0 overflow-hidden">
       <div className="relative h-44 w-full md:h-56 bg-muted">
-        <Image
+        <OptimisedImage
           src={getTournamentBannerUrl(tournament.id)}
           alt={`${tournament.name} banner`}
           fill
@@ -106,9 +106,11 @@ export function TournamentHeader({ tournament, bannerSizes }: TournamentHeaderPr
                 }}
               >
                 {sponsorLogo && (
-                  <img
+                  <OptimisedImage
                     src={sponsorLogo}
                     alt={primarySponsor.name}
+                    width={20}
+                    height={20}
                     className="h-5 w-5 rounded object-contain"
                   />
                 )}

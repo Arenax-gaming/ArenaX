@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 export interface SponsorBrand {
   sponsor_id: string;
@@ -60,7 +61,7 @@ export function SponsorBrands() {
             className="flex items-center gap-3 rounded-lg border px-3 py-2"
             style={{ borderColor: brand.color }}
           >
-            <img
+            <OptimisedImage
               src={brand.logo_url}
               alt=""
               width={32}
