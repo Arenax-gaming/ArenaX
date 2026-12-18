@@ -4,6 +4,7 @@ import { TxStatus } from '@prisma/client';
 import stellarSigningService from './stellar-signing.service';
 import { getCorrelationId } from './correlation.service';
 import { logger } from './logger.service';
+import { stellarService } from './stellar.service';
 
 export class StellarTxService {
     private server: Horizon.Server;
@@ -63,8 +64,11 @@ export class StellarTxService {
             // 3. Initial log as PENDING (includes correlationId in payload metadata)
             await this.logTransaction(txHash, userId, type, TxStatus.PENDING, finalTx.toXDR(), correlationId);
 
-            // 4. Submit to Horizon
-            const response = await this.server.submitTransaction(finalTx);
+            // 4. Submit to Horizon with automatic retry, jitter, and sequence number refresh
+            const response = await stellarService.submitTransactionWithRetry(finalTx, {
+                userId,
+                type,
+            });
 
             // 5. Update to SUCCESS
             await this.updateTransactionStatus(txHash, TxStatus.SUCCESS);

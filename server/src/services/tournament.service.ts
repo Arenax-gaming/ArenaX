@@ -2,6 +2,8 @@ import { PrismaClient, TournamentFormat, TournamentStatus, TournamentRound } fro
 import { logger } from './logger.service';
 import { HttpError } from '../utils/http-error';
 import { getDatabaseClient } from './database.service';
+import { assertValidTournamentStatusTransition } from '../types/tournament.types';
+import { convertDateToUtc, isValidTimezone } from '../middleware/validate.middleware';
 
 const prisma = new Proxy({} as PrismaClient, {
   get: (_target, prop) => (getDatabaseClient() as any)[prop]
@@ -54,6 +56,92 @@ interface DoubleEliminationMatchMetadata {
 }
 
 export class TournamentService {
+  /**
+   * Transition a tournament's status using the central state machine.
+   * Rejects invalid transitions with HTTP 409 `INVALID_STATUS_TRANSITION`
+   * and logs every valid transition with userId, old/new status, and timestamp.
+   */
+  async transitionStatus(
+    tournamentId: string,
+    nextStatus: TournamentStatus,
+    userId: string = 'system',
+    extraData: Record<string, any> = {},
+  ) {
+    const tournament = await prisma.tournament.findUnique({
+      where: { id: tournamentId },
+    });
+
+    if (!tournament) {
+      throw new HttpError(404, 'Tournament not found');
+    }
+
+    const oldStatus = tournament.status;
+    assertValidTournamentStatusTransition(oldStatus, nextStatus);
+
+    const updated = await prisma.tournament.update({
+      where: { id: tournamentId },
+      data: {
+        ...extraData,
+        status: nextStatus,
+      },
+    });
+
+    logger.info('Tournament status transitioned', {
+      tournamentId,
+      userId,
+      oldStatus,
+      newStatus: nextStatus,
+      timestamp: new Date().toISOString(),
+    });
+
+    return updated;
+  }
+
+  /**
+   * List tournaments with optional status and timezone-aware date range filtering
+   * (`from` / `to` converted to UTC using `timezone`, defaulting to UTC).
+   */
+  async listTournaments(filters?: {
+    status?: TournamentStatus;
+    from?: string | Date;
+    to?: string | Date;
+    timezone?: string;
+  }) {
+    const where: Record<string, any> = {};
+
+    if (filters?.status) {
+      where.status = filters.status;
+    }
+
+    if (filters && (filters.from || filters.to)) {
+      const tz = filters.timezone || 'UTC';
+      if (!isValidTimezone(tz)) {
+        throw new HttpError(
+          400,
+          `Unrecognised timezone "${tz}". Please provide a valid IANA timezone (e.g. "UTC", "Africa/Lagos").`,
+        );
+      }
+
+      const startDateFilter: Record<string, Date> = {};
+      if (filters.from) {
+        startDateFilter.gte = filters.from instanceof Date
+          ? filters.from
+          : convertDateToUtc(filters.from, tz);
+      }
+      if (filters.to) {
+        startDateFilter.lte = filters.to instanceof Date
+          ? filters.to
+          : convertDateToUtc(filters.to, tz);
+      }
+      where.startDate = startDateFilter;
+    }
+
+    return prisma.tournament.findMany({
+      where,
+      orderBy: { startDate: 'desc' },
+    });
+  }
+
   /**
    * Create a new tournament with configuration
    */
@@ -302,14 +390,13 @@ export class TournamentService {
           throw new Error('Unsupported tournament format');
       }
 
-      // Update tournament status
-      await prisma.tournament.update({
-        where: { id: tournamentId },
-        data: {
-          status: TournamentStatus.IN_PROGRESS,
-          currentRound: 1,
-        },
-      });
+      // Update tournament status via state machine guard
+      await this.transitionStatus(
+        tournamentId,
+        TournamentStatus.IN_PROGRESS,
+        tournament.organizerId,
+        { currentRound: 1 },
+      );
 
       logger.info('Tournament bracket generated', {
         tournamentId,
@@ -966,14 +1053,13 @@ export class TournamentService {
       }
     }
 
-    // Update tournament status
-    await prisma.tournament.update({
-      where: { id: tournamentId },
-      data: {
-        status: TournamentStatus.COMPLETED,
-        endDate: new Date(),
-      },
-    });
+    // Update tournament status via state machine guard
+    await this.transitionStatus(
+      tournamentId,
+      TournamentStatus.COMPLETED,
+      tournament.organizerId,
+      { endDate: new Date() },
+    );
 
     logger.info('Tournament completed', {
       tournamentId,
