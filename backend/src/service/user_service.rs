@@ -65,6 +65,42 @@ impl UserService {
         Ok(user)
     }
 
+    /// Map a `User` row to the public profile view. This is the single place
+    /// that enforces field-level visibility for public profile responses
+    /// (email is never exposed), shared by `GET /users/:id` and
+    /// `POST /users/batch`.
+    fn public_profile_from_user(user: User) -> UserProfile {
+        UserProfile {
+            id: user.id,
+            username: user.username,
+            email: None, // Don't expose email in public profile
+            display_name: user.display_name,
+            avatar_url: user.avatar_url,
+            is_verified: user.is_verified,
+            created_at: user.created_at,
+            skill_score: user.reputation_score,
+            fair_play_score: user.reputation_score,
+            is_bad_actor: user.is_banned,
+        }
+    }
+
+    async fn cache_profile(&self, profile: &UserProfile) {
+        let Some(redis_client) = &self.redis_client else {
+            return;
+        };
+        if let Ok(mut connection) = redis_client.get_multiplexed_async_connection().await {
+            if let Ok(serialized) = serde_json::to_string(profile) {
+                let _: Result<(), _> = connection
+                    .set_ex(
+                        Self::profile_cache_key(profile.id),
+                        serialized,
+                        PROFILE_CACHE_TTL_SECONDS,
+                    )
+                    .await;
+            }
+        }
+    }
+
     /// Get a user profile by ID (public view)
     pub async fn get_user_profile(&self, user_id: Uuid) -> Result<UserProfile, ApiError> {
         let cache_key = Self::profile_cache_key(user_id);
@@ -88,31 +124,104 @@ impl UserService {
         crate::metrics::record_profile_cache_miss();
 
         let user = self.get_user_by_id(user_id).await?;
+        let profile = Self::public_profile_from_user(user);
+        self.cache_profile(&profile).await;
 
-        let profile = UserProfile {
-            id: user.id,
-            username: user.username,
-            email: None, // Don't expose email in public profile
-            display_name: user.display_name,
-            avatar_url: user.avatar_url,
-            is_verified: user.is_verified,
-            created_at: user.created_at,
-            skill_score: user.reputation_score,
-            fair_play_score: user.reputation_score,
-            is_bad_actor: user.is_banned,
-        };
+        Ok(profile)
+    }
 
-        if let Some(redis_client) = &self.redis_client {
-            if let Ok(mut connection) = redis_client.get_multiplexed_async_connection().await {
-                if let Ok(serialized) = serde_json::to_string(&profile) {
-                    let _: Result<(), _> = connection
-                        .set_ex(&cache_key, serialized, PROFILE_CACHE_TTL_SECONDS)
-                        .await;
-                }
+    /// Get public profiles for up to `MAX_BATCH_PROFILE_IDS` users in one
+    /// request (#1539).
+    ///
+    /// Cache is keyed per user ID (same key and 60s TTL as the single-user
+    /// endpoint), never per batch. Missing IDs are omitted from `profiles` and
+    /// returned in `not_found` instead of failing the whole request.
+    pub async fn get_user_profiles_batch(
+        &self,
+        user_ids: Vec<Uuid>,
+    ) -> Result<BatchProfilesResult, ApiError> {
+        // Deduplicate while preserving request order.
+        let mut unique_ids: Vec<Uuid> = Vec::with_capacity(user_ids.len());
+        for id in user_ids {
+            if !unique_ids.contains(&id) {
+                unique_ids.push(id);
             }
         }
 
-        Ok(profile)
+        let mut cached_profiles: std::collections::HashMap<Uuid, UserProfile> =
+            std::collections::HashMap::new();
+        let mut missing: Vec<Uuid> = Vec::new();
+
+        if let Some(redis_client) = &self.redis_client {
+            let connection = redis_client.get_multiplexed_async_connection().await;
+            match connection {
+                Ok(mut connection) => {
+                    for id in &unique_ids {
+                        let key = Self::profile_cache_key(*id);
+                        match connection.get::<_, Option<String>>(&key).await {
+                            Ok(Some(raw)) => {
+                                if let Ok(profile) = serde_json::from_str::<UserProfile>(&raw) {
+                                    crate::metrics::record_profile_cache_hit();
+                                    let _: Result<(), _> = connection
+                                        .expire(&key, PROFILE_CACHE_TTL_SECONDS as i64)
+                                        .await;
+                                    cached_profiles.insert(*id, profile);
+                                } else {
+                                    missing.push(*id);
+                                }
+                            }
+                            Ok(None) => {
+                                crate::metrics::record_profile_cache_miss();
+                                missing.push(*id);
+                            }
+                            Err(error) => {
+                                tracing::warn!(%id, %error, "Batch profile cache read failed");
+                                crate::metrics::record_profile_cache_miss();
+                                missing.push(*id);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Batch profile cache connection failed");
+                    missing.extend(unique_ids.iter().copied());
+                }
+            }
+        } else {
+            missing.extend(unique_ids.iter().copied());
+        }
+
+        if !missing.is_empty() {
+            let users = sqlx::query_as::<_, User>(
+                r#"
+                SELECT * FROM users WHERE id = ANY($1)
+                "#,
+            )
+            .bind(&missing)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ApiError::database_error)?;
+
+            for user in users {
+                let profile = Self::public_profile_from_user(user);
+                self.cache_profile(&profile).await;
+                cached_profiles.insert(profile.id, profile);
+            }
+        }
+
+        let mut profiles = Vec::with_capacity(unique_ids.len());
+        let mut not_found = Vec::new();
+        for id in unique_ids {
+            match cached_profiles.remove(&id) {
+                Some(profile) => profiles.push(profile),
+                None => not_found.push(id),
+            }
+        }
+
+        Ok(BatchProfilesResult {
+            profiles,
+            not_found,
+        })
     }
 
     /// Get current user's full profile (authenticated view)
@@ -367,6 +476,13 @@ impl UserService {
         .map_err(ApiError::database_error)?
         .ok_or_else(|| ApiError::not_found("Data export job not found"))
     }
+}
+
+/// Result of a batch user-profile lookup (#1539).
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchProfilesResult {
+    pub profiles: Vec<UserProfile>,
+    pub not_found: Vec<Uuid>,
 }
 
 /// Data export job row (GDPR data portability).
