@@ -391,6 +391,22 @@ impl LeaderboardService {
         category: &str,
         player_id: Uuid,
     ) -> Result<(), ApiError> {
+        // Read the player's current rank before the update so we can detect a
+        // change and emit a targeted RankChanged event (Issue #1687).
+        let old_ranking = sqlx::query_scalar::<_, Option<i32>>(
+            r#"
+            SELECT ranking FROM leaderboards
+            WHERE user_id = $1 AND game = $2 AND period = 'all_time'
+            LIMIT 1
+            "#,
+        )
+        .bind(player_id)
+        .bind(category)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::DatabaseError(e))?
+        .flatten();
+
         // Optimized: batch Elo rating and match stats queries
         let player_stats = sqlx::query_as::<_, (Option<i32>, i32, i32, i32)>(
             r#"
@@ -481,6 +497,26 @@ impl LeaderboardService {
             },
         )
         .await;
+
+        // Send a targeted `leaderboard:rank_changed` event directly to the
+        // affected player (Issue #1687).  Only fires when the rank number
+        // changed; `publish_rank_changed_to_player` is a no-op for a tie.
+        // The event is delivered over the player's `user:<uuid>` channel, so
+        // it only reaches that player's active WebSocket connections — not
+        // the entire category subscriber list.
+        if old_ranking != Some(new_ranking) {
+            if let Some(broadcaster) = &self.broadcaster {
+                broadcaster
+                    .publish_rank_changed_to_player(
+                        player_id,
+                        old_ranking,
+                        new_ranking,
+                        elo_rating,
+                        category,
+                    )
+                    .await;
+            }
+        }
 
         if let Some(sync) = &self.sync {
             if let Err(error) = sync
