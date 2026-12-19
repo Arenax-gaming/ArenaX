@@ -8,6 +8,15 @@ use crate::api_error::ApiError;
 use crate::auth::middleware::ClaimsExt;
 use crate::service::UserService;
 
+/// Maximum number of user IDs accepted by `POST /api/users/batch` (#1539).
+const MAX_BATCH_USER_IDS: usize = 100;
+
+#[derive(Deserialize)]
+pub struct BatchUserProfileRequest {
+    #[serde(alias = "ids", alias = "userIds")]
+    pub user_ids: Vec<Uuid>,
+}
+
 #[derive(Deserialize)]
 pub struct UpdateProfileRequest {
     pub username: Option<String>,
@@ -29,6 +38,33 @@ pub async fn get_user_profile(
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "success": true,
         "data": profile
+    })))
+}
+
+/// POST /api/users/batch
+/// Get public profiles for up to 100 users in a single request. Missing IDs
+/// are omitted from `data` and listed in `notFound`.
+pub async fn get_users_batch(
+    pool: web::Data<sqlx::PgPool>,
+    redis: web::Data<Arc<RedisClient>>,
+    body: web::Json<BatchUserProfileRequest>,
+) -> Result<HttpResponse, ApiError> {
+    if body.user_ids.len() > MAX_BATCH_USER_IDS {
+        return Err(ApiError::bad_request(format!(
+            "Too many user IDs: maximum is {}",
+            MAX_BATCH_USER_IDS
+        )));
+    }
+
+    let service = UserService::new(pool.get_ref().clone()).with_redis(redis.get_ref().clone());
+    let result = service
+        .get_user_profiles_batch(body.user_ids.clone())
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "data": result.profiles,
+        "notFound": result.not_found
     })))
 }
 
@@ -174,6 +210,7 @@ pub async fn get_export_job(
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/users")
+            .route("/batch", web::post().to(get_users_batch))
             .route("/{id}", web::get().to(get_user_profile))
             .route("/me", web::get().to(get_current_user_profile))
             .route("/me", web::put().to(update_user_profile))
@@ -194,6 +231,18 @@ mod tests {
         let req: UpdateProfileRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.username, Some("new_username".to_string()));
         assert_eq!(req.avatar_url, Some("https://example.com/avatar.jpg".to_string()));
+    }
+
+    #[test]
+    fn test_batch_request_deserialization() {
+        let json = r#"{"user_ids":["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000002"]}"#;
+        let req: BatchUserProfileRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.user_ids.len(), 2);
+    }
+
+    #[test]
+    fn test_batch_limit_is_100() {
+        assert_eq!(MAX_BATCH_USER_IDS, 100);
     }
 
     #[test]

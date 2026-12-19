@@ -16,6 +16,9 @@
 
 use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Bytes, Env, Symbol, Vec};
 
+mod types;
+pub use types::EntryFeeTier;
+
 /// Client for tournament hook contracts. Mirrors the interface defined in
 /// `composable-example::tournament_hooks`; declared here so this contract does
 /// not link another contract's exports into its own wasm.
@@ -77,6 +80,9 @@ pub enum DataKey {
     /// register. Kept under its own key so existing `CommunityTournament`
     /// entries decode unchanged.
     Whitelist(u64),
+    /// Current entry fee tier for a tournament (#1540). Absent means
+    /// `EntryFeeTier::Free`.
+    FeeTier(u64),
 }
 
 #[contract]
@@ -267,10 +273,35 @@ impl SponsoredTournamentContract {
         );
     }
 
+    /// The tournament's current entry fee tier (#1540). Defaults to `Free`.
+    pub fn get_fee_tier(env: Env, tournament_id: u64) -> EntryFeeTier {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FeeTier(tournament_id))
+            .unwrap_or(EntryFeeTier::Free)
+    }
+
+    /// Set the entry fee tier for a tournament (organizer only, before any
+    /// registrations). Once a player has registered the tier is locked and
+    /// changes panic with `tier locked` (#1540).
+    pub fn set_fee_tier(env: Env, tournament_id: u64, tier: EntryFeeTier) {
+        Self::require_organizer(&env, tournament_id);
+        if !Self::get_participants(env.clone(), tournament_id).is_empty()
+            || Self::get_phase(env.clone(), tournament_id) != TournamentPhase::Registration
+        {
+            panic!("tier locked");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::FeeTier(tournament_id), &tier);
+    }
+
     /// Register a player for an approved tournament, then invoke `on_register`.
     /// Invite-only tournaments reject players not on the whitelist with
-    /// `not_whitelisted`.
-    pub fn register_player(env: Env, tournament_id: u64, player: Address) {
+    /// `not_whitelisted`. The submitted `fee_amount` must match the
+    /// tournament's configured entry fee tier or registration panics with
+    /// `fee_mismatch` (#1540). On success emits `fee_tier_validated`.
+    pub fn register_player(env: Env, tournament_id: u64, player: Address, fee_amount: i128) {
         player.require_auth();
 
         let tournament = Self::get_tournament(env.clone(), tournament_id);
@@ -285,6 +316,11 @@ impl SponsoredTournamentContract {
             }
         }
 
+        let tier = Self::get_fee_tier(env.clone(), tournament_id);
+        if !tier.validate(fee_amount) {
+            panic!("fee_mismatch");
+        }
+
         let mut participants = Self::get_participants(env.clone(), tournament_id);
         if participants.contains(&player) {
             panic!("already registered");
@@ -293,6 +329,11 @@ impl SponsoredTournamentContract {
         env.storage()
             .persistent()
             .set(&DataKey::Participants(tournament_id), &participants);
+
+        env.events().publish(
+            (Symbol::new(&env, "fee_tier_validated"), tournament_id),
+            (player.clone(), tier, fee_amount),
+        );
 
         if let Some(hook) = Self::get_tournament_hook(env.clone(), tournament_id) {
             TournamentHookClient::new(&env, &hook).on_register(&tournament_id, &player);
