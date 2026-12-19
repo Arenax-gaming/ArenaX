@@ -2,8 +2,10 @@ import { TournamentStatus } from '@prisma/client';
 import { TournamentService } from '../services/tournament.service';
 import { logger } from '../services/logger.service';
 import { getDatabaseClient } from '../services/database.service';
+import { MatchService } from '../services/match.service';
 
 const tournamentService = new TournamentService();
+const matchService = new MatchService();
 const prisma = getDatabaseClient();
 
 /**
@@ -204,6 +206,35 @@ export class TournamentJob {
   }
 
   /**
+   * Auto-close stale open disputes (#1651).
+   *
+   * Disputes that sit OPEN for more than 30 days without admin action are
+   * closed automatically with reason `auto_closed_stale`, resolving the match
+   * in favour of its original result. Disputes carrying freshly submitted
+   * evidence are excluded by the service layer. The service is idempotent, so
+   * extra invocations on the same day are harmless no-ops.
+   */
+  async closeStaleDisputes(): Promise<number> {
+    try {
+      const result = await matchService.closeStaleDisputes();
+
+      if (result.closed > 0) {
+        logger.info('Auto-closed stale disputes', {
+          closed: result.closed,
+          disputeIds: result.closedDisputeIds,
+          skippedForActiveEvidence: result.skippedForActiveEvidence,
+          olderThanDays: result.olderThanDays,
+        });
+      }
+
+      return result.closed;
+    } catch (error) {
+      logger.error('Failed to auto-close stale disputes', { error });
+      return 0;
+    }
+  }
+
+  /**
    * Run all tournament maintenance tasks
    */
   async runMaintenance() {
@@ -212,9 +243,68 @@ export class TournamentJob {
     await this.updateTournamentStatuses();
     await this.processCheckInDeadline();
     await this.cleanupOldTournaments();
+    await this.closeStaleDisputes();
 
     logger.info('Tournament maintenance completed');
   }
 }
 
 export default new TournamentJob();
+
+// ── Daily stale-dispute auto-close scheduler (#1651) ─────────────────────────
+//
+// The server has no external cron dependency; timers elsewhere in the
+// codebase (health monitor, maintenance service) use setInterval, so the
+// daily cadence is built the same way: a short tick interval that fires the
+// job at most once per UTC day. Idempotency is additionally guaranteed at the
+// database level by the service, so overlapping or repeated runs cannot close
+// anything twice.
+
+let disputeAutoCloseTimer: ReturnType<typeof setInterval> | null = null;
+let disputeAutoCloseLastRunDay: string | null = null;
+let disputeAutoCloseRunning = false;
+
+const utcDayKey = (date: Date): string => date.toISOString().slice(0, 10);
+
+export const runDailyDisputeAutoClose = async (): Promise<number> => {
+  const dayKey = utcDayKey(new Date());
+
+  // Once-per-day guard (scheduler-level idempotency).
+  if (disputeAutoCloseLastRunDay === dayKey) {
+    return 0;
+  }
+  if (disputeAutoCloseRunning) {
+    return 0;
+  }
+
+  disputeAutoCloseRunning = true;
+  try {
+    const closed = await new TournamentJob().closeStaleDisputes();
+    disputeAutoCloseLastRunDay = dayKey;
+    return closed;
+  } finally {
+    disputeAutoCloseRunning = false;
+  }
+};
+
+export const startDisputeAutoCloseScheduler = (options: { tickMs?: number } = {}): void => {
+  if (disputeAutoCloseTimer) return;
+
+  const tickMs = options.tickMs ?? 60 * 60 * 1000; // hourly tick, daily execution
+
+  disputeAutoCloseTimer = setInterval(() => {
+    runDailyDisputeAutoClose().catch((error) => {
+      logger.error('Dispute auto-close scheduler tick failed', { error });
+    });
+  }, tickMs);
+
+  // Do not keep the process alive purely for this timer; shutdown clears it.
+  disputeAutoCloseTimer.unref?.();
+};
+
+export const stopDisputeAutoCloseScheduler = (): void => {
+  if (disputeAutoCloseTimer) {
+    clearInterval(disputeAutoCloseTimer);
+    disputeAutoCloseTimer = null;
+  }
+};

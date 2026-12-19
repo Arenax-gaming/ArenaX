@@ -3,9 +3,22 @@ import { MatchStatus } from '@prisma/client';
 import { AuditService } from './audit.service';
 import { createNotificationService } from './notification.service';
 import { uploadMatchScreenshot } from './storage.service';
+import { logger } from './logger.service';
 
 const notificationService = createNotificationService();
 import os from 'node:os';
+
+// ── Stale dispute auto-close (#1651) ────────────────────────────────────────
+// Disputes left OPEN longer than this are eligible for automatic closure.
+const STALE_DISPUTE_DAYS = 30;
+// Canonical machine-readable reason stamped on every auto-closed dispute.
+const AUTO_CLOSE_REASON = 'auto_closed_stale';
+// A dispute touched (evidence submitted/updated) within this window is treated
+// as having an active evidence submission and is skipped by auto-closure.
+// The server tracks evidence on the dispute row itself (`evidenceUrls` plus
+// `updatedAt` as the last evidence-activity timestamp), so recency of the
+// row's update is the "active submission" signal.
+const ACTIVE_EVIDENCE_WINDOW_DAYS = 7;
 
 interface MatchRequest {
     playerAId: string;
@@ -357,6 +370,210 @@ export class MatchService {
         );
 
         return updatedDispute;
+    }
+
+    /**
+     * Recompute the winner implied by the originally reported scores.
+     *
+     * When both players reported conflicting scores the match was flipped to
+     * DISPUTED and `winnerId` was cleared, so "resolving in favour of the
+     * original match result" means falling back to the scores stored in the
+     * match metadata (player A's report is used as the reference, matching
+     * how the agreeing-score path computes the winner).
+     */
+    private resolveOriginalWinner(match: { playerAId: string; playerBId: string; winnerId: string | null; metadata: any }): string | null {
+        if (match.winnerId) return match.winnerId;
+
+        const metadata =
+            match.metadata &&
+            typeof match.metadata === 'object' &&
+            !Array.isArray(match.metadata)
+                ? (match.metadata as Record<string, any>)
+                : {};
+
+        const reports =
+            metadata.scoreReports &&
+            typeof metadata.scoreReports === 'object'
+                ? (metadata.scoreReports as Record<string, any>)
+                : {};
+
+        const reference = reports[match.playerAId] ?? reports[match.playerBId];
+        if (!reference || typeof reference.scoreA !== 'number' || typeof reference.scoreB !== 'number') {
+            return null;
+        }
+
+        if (reference.scoreA === reference.scoreB) return null;
+        return reference.scoreA > reference.scoreB ? match.playerAId : match.playerBId;
+    }
+
+    /**
+     * Bulk-close stale open disputes (#1651).
+     *
+     * Closes every dispute that has been OPEN for more than `olderThanDays`
+     * with reason `auto_closed_stale`, resolving the underlying match in favour
+     * of its original result (reported scores), and notifies both match
+     * parties of the closure.
+     *
+     * Idempotency: each dispute is only transitioned out of OPEN via a
+     * conditional `updateMany({ where: { id, status: 'OPEN' } })` inside a
+     * transaction, so running this twice on the same day (or concurrently from
+     * the daily job and the admin endpoint) closes nothing the second time.
+     *
+     * Exclusions: disputes whose evidence was submitted/updated within the
+     * active-evidence window are skipped, because their submissions are still
+     * being reviewed.
+     */
+    async closeStaleDisputes(options: {
+        olderThanDays?: number;
+        actorId?: string;
+        notify?: boolean;
+    } = {}): Promise<{
+        closed: number;
+        closedDisputeIds: string[];
+        skippedForActiveEvidence: number;
+        olderThanDays: number;
+    }> {
+        const prisma = getDatabaseClient();
+
+        const olderThanDays =
+            typeof options.olderThanDays === 'number' && Number.isFinite(options.olderThanDays) && options.olderThanDays > 0
+                ? Math.floor(options.olderThanDays)
+                : STALE_DISPUTE_DAYS;
+        const notify = options.notify !== false;
+
+        const now = new Date();
+        const staleCutoff = new Date(now.getTime() - olderThanDays * 24 * 60 * 60 * 1000);
+        const activeEvidenceCutoff = new Date(now.getTime() - ACTIVE_EVIDENCE_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+
+        // Candidate set: open for longer than the threshold. Disputes whose
+        // row was touched inside the active-evidence window are excluded here
+        // (evidence submission bumps `updatedAt`), so they are never closed
+        // underneath an in-flight review.
+        const staleDisputes = await prisma.dispute.findMany({
+            where: {
+                status: 'OPEN',
+                createdAt: { lt: staleCutoff },
+                updatedAt: { lt: activeEvidenceCutoff },
+            },
+            include: { match: true },
+            orderBy: { createdAt: 'asc' },
+        });
+
+        // Observability: how many otherwise-stale disputes were spared
+        // because their evidence was submitted/updated within the
+        // active-evidence window.
+        const skippedForActiveEvidence = await prisma.dispute.count({
+            where: {
+                status: 'OPEN',
+                createdAt: { lt: staleCutoff },
+                updatedAt: { gte: activeEvidenceCutoff },
+            },
+        });
+
+        const closedDisputeIds: string[] = [];
+        const notifiedParties: { disputeId: string; playerAId: string; playerBId: string }[] = [];
+
+        for (const dispute of staleDisputes) {
+            const match = dispute.match;
+
+            await prisma.$transaction(async (tx) => {
+                // Guarded transition: only this dispute, and only while it is
+                // still OPEN. A concurrent run that already closed it yields
+                // count 0 and this iteration becomes a no-op.
+                const { count } = await tx.dispute.updateMany({
+                    where: { id: dispute.id, status: 'OPEN' },
+                    data: {
+                        status: 'DISMISSED',
+                        resolution: AUTO_CLOSE_REASON,
+                        resolvedById: options.actorId ?? null,
+                        resolvedAt: now,
+                    },
+                });
+
+                if (count === 0) return;
+
+                // Resolve the match in favour of the original result: keep the
+                // reported outcome (recomputing the winner from the original
+                // score reports when the dispute cleared it) and finalize.
+                const originalWinnerId = this.resolveOriginalWinner(match);
+
+                await tx.match.update({
+                    where: { id: match.id },
+                    data: {
+                        status: MatchStatus.FINALIZED,
+                        winnerId: originalWinnerId,
+                        ...(match.endedAt ? {} : { endedAt: now }),
+                    },
+                });
+
+                closedDisputeIds.push(dispute.id);
+                notifiedParties.push({
+                    disputeId: dispute.id,
+                    playerAId: match.playerAId,
+                    playerBId: match.playerBId,
+                });
+            });
+        }
+
+        if (options.actorId) {
+            // Admin-triggered bulk closure is attributable to a real admin, so
+            // it lands in the tamper-evident audit trail. The scheduled job
+            // has no admin actor; its runs are recorded via structured logs.
+            await AuditService.logAction({
+                adminId: options.actorId,
+                action: 'BULK_CLOSE_STALE_DISPUTES',
+                targetType: 'DISPUTE',
+                targetId: 'bulk-close',
+                details: {
+                    reason: AUTO_CLOSE_REASON,
+                    closed: closedDisputeIds.length,
+                    disputeIds: closedDisputeIds,
+                    olderThanDays,
+                },
+            });
+        } else {
+            logger.info('Stale disputes auto-closed by scheduled job', {
+                reason: AUTO_CLOSE_REASON,
+                closed: closedDisputeIds.length,
+                disputeIds: closedDisputeIds,
+                olderThanDays,
+            });
+        }
+
+        if (notify) {
+            // Notify both parties of every dispute that was actually closed.
+            await Promise.all(
+                notifiedParties.map(({ disputeId, playerAId, playerBId }) =>
+                    Promise.all(
+                        [playerAId, playerBId].map((playerId) =>
+                            notificationService
+                                .sendNotification(
+                                    playerId,
+                                    'dispute_auto_closed',
+                                    'Dispute closed',
+                                    'Your match dispute was open for more than ' +
+                                        olderThanDays +
+                                        ' days without resolution and has been closed automatically. The original match result stands.',
+                                )
+                                .catch((error) =>
+                                    logger.error('Failed to send dispute auto-close notification', {
+                                        disputeId,
+                                        playerId,
+                                        error,
+                                    }),
+                                ),
+                        ),
+                    ),
+                ),
+            );
+        }
+
+        return {
+            closed: closedDisputeIds.length,
+            closedDisputeIds,
+            skippedForActiveEvidence,
+            olderThanDays,
+        };
     }
 
     /**
