@@ -3,6 +3,7 @@ import {
     getAdminStatus,
     listDisputes,
     resolveDispute,
+    bulkCloseDisputes,
     getDisputeEvidenceSignedUrl,
     listAuditLogs,
     replayPayment,
@@ -76,6 +77,9 @@ router.post('/moderation/review', restrictToScope('MODERATION:REVIEW'), reviewCo
 // System
 router.get('/system/health', getSystemHealth);
 router.get('/disputes', listDisputes);
+// Manual admin-triggered bulk closure of stale disputes (#1651).
+// Registered before the parameterised /disputes/:id/... routes.
+router.post('/disputes/bulk-close', restrictToScope('DISPUTES:WRITE'), bulkCloseDisputes);
 router.post('/disputes/:id/resolve', resolveDispute);
 // Signed, time-limited access to private dispute evidence (#1570)
 router.get('/disputes/:id/evidence-url', getDisputeEvidenceSignedUrl);
