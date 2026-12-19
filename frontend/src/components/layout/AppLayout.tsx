@@ -8,6 +8,7 @@ import { MobileHeaderActions } from "@/components/layout/MobileHeaderActions";
 import { Logo } from "@/components/common/Logo";
 import { ToastContainer } from "@/components/notifications/Toast";
 import { OfflineBanner } from "@/components/layout/OfflineBanner";
+import { AnnouncementBanner } from "@/components/layout/AnnouncementBanner";
 import { SkipLink } from "@/components/ui/SkipLink";
 import { BottomNav } from "@/components/ui/BottomNav";
 import { PageTransition } from "@/components/layout/PageTransition";
@@ -80,6 +81,10 @@ export function AppLayout({ children }: AppLayoutProps) {
             <MobileHeaderActions />
           </div>
         </header>
+        {/* #1673: persistent banner for unread system announcements, below
+            the top navigation bar. Renders nothing when all active
+            announcements have been dismissed. */}
+        <AnnouncementBanner />
         <main id="main-content" tabIndex={-1} className="container focus:outline-none py-6 md:py-10 flex-1 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] md:pb-10" role="main">
           <PageTransition>{children}</PageTransition>
         </main>
