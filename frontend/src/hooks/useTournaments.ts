@@ -1,5 +1,11 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { pinnedFetch } from "@/api/certificatePinning";
 import { Tournament, TournamentFilters, TournamentTeamSize } from "@/types/tournament";
 
 /**
@@ -132,4 +138,138 @@ export function validateRoster(
   }
 
   return { valid: errors.length === 0, errors };
+}
+
+// ─── Co-organisers (issue #1709) ────────────────────────────────────────────
+
+export interface CoOrganiser {
+  userId: string;
+  username: string;
+  avatar?: string;
+  /** "pending" until the invitee accepts the in-app invite. */
+  status: "pending" | "accepted";
+  invitedAt: string;
+}
+
+export interface UserSearchResult {
+  id: string;
+  username: string;
+  avatar?: string;
+}
+
+async function jsonRequest<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const res = await pinnedFetch(url, {
+    ...init,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.message ?? `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+const coOrganisersUrl = (tournamentId: string) =>
+  `/api/v1/tournaments/${encodeURIComponent(tournamentId)}/co-organisers`;
+
+export const coOrganisersKey = (tournamentId: string) =>
+  ["tournamentCoOrganisers", tournamentId] as const;
+
+/** Lists a tournament's co-organisers (accepted and pending invites). */
+export function useCoOrganisers(tournamentId: string, enabled = true) {
+  return useQuery<CoOrganiser[]>({
+    queryKey: coOrganisersKey(tournamentId),
+    queryFn: () => jsonRequest<CoOrganiser[]>(coOrganisersUrl(tournamentId)),
+    enabled: enabled && !!tournamentId,
+    staleTime: 15_000,
+  });
+}
+
+/** Username search used by the co-organiser invite box. */
+export function useUserSearch(query: string) {
+  const q = query.trim();
+  return useQuery<UserSearchResult[]>({
+    queryKey: ["userSearch", q],
+    queryFn: () =>
+      jsonRequest<UserSearchResult[]>(
+        `/api/v1/users/search?${new URLSearchParams({ q, limit: "8" })}`,
+      ),
+    enabled: q.length >= 2,
+    staleTime: 30_000,
+  });
+}
+
+/**
+ * Invites a user as co-organiser. The backend creates the invitee's in-app
+ * notification (with Accept/Decline actions) as part of this call.
+ */
+export function useInviteCoOrganiser(tournamentId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (user: UserSearchResult) =>
+      jsonRequest<CoOrganiser>(coOrganisersUrl(tournamentId), {
+        method: "POST",
+        body: JSON.stringify({ userId: user.id }),
+      }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: coOrganisersKey(tournamentId) }),
+  });
+}
+
+/**
+ * Removes a co-organiser (or cancels a pending invite). Edit access is revoked
+ * server-side; we optimistically drop them from the list and invalidate the
+ * tournament queries so any permission-gated UI refreshes immediately.
+ */
+export function useRemoveCoOrganiser(tournamentId: string) {
+  const qc = useQueryClient();
+  const key = coOrganisersKey(tournamentId);
+  return useMutation({
+    mutationFn: (userId: string) =>
+      jsonRequest<void>(
+        `${coOrganisersUrl(tournamentId)}/${encodeURIComponent(userId)}`,
+        { method: "DELETE" },
+      ),
+    onMutate: async (userId) => {
+      await qc.cancelQueries({ queryKey: key });
+      const previous = qc.getQueryData<CoOrganiser[]>(key);
+      qc.setQueryData<CoOrganiser[]>(key, (list) =>
+        (list ?? []).filter((c) => c.userId !== userId),
+      );
+      return { previous };
+    },
+    onError: (_err, _userId, ctx) => {
+      if (ctx?.previous) qc.setQueryData(key, ctx.previous);
+    },
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: key });
+      qc.invalidateQueries({ queryKey: ["tournament", tournamentId] });
+      qc.invalidateQueries({ queryKey: ["tournaments"] });
+    },
+  });
+}
+
+/** Invitee side: accept or decline a co-organiser invite from a notification. */
+export function useRespondToCoOrganiserInvite() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      tournamentId,
+      accept,
+    }: {
+      tournamentId: string;
+      accept: boolean;
+    }) =>
+      jsonRequest<void>(
+        `${coOrganisersUrl(tournamentId)}/invite/${accept ? "accept" : "decline"}`,
+        { method: "POST" },
+      ),
+    onSuccess: (_data, { tournamentId }) => {
+      qc.invalidateQueries({ queryKey: coOrganisersKey(tournamentId) });
+      qc.invalidateQueries({ queryKey: ["notifications"] });
+      qc.invalidateQueries({ queryKey: ["tournaments"] });
+    },
+  });
 }

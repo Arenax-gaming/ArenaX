@@ -54,6 +54,8 @@ export interface AchievementUnlockedEvent {
     achievementName: string
     points: number
     timestamp: string
+    /** Rarity of the unlocked achievement; drives the toast confetti density. */
+    rarity?: 'common' | 'rare' | 'epic' | 'legendary'
 }
 
 export interface ShareAchievementResponse {

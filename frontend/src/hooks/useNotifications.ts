@@ -34,6 +34,8 @@ export interface AppNotification {
   read: boolean;
   createdAt: string; // ISO 8601
   href?: string;
+  /** Present on co-organiser invites; renders Accept/Decline actions. */
+  coOrganiserInvite?: { tournamentId: string; tournamentName?: string };
 }
 
 interface NotificationsPage {
