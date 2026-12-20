@@ -1,4 +1,4 @@
-# Contributing to ArenaX gaming
+# Contributing to ArenaX gaming intricate
 
 ## Branches
 
