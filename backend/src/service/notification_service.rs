@@ -11,9 +11,12 @@
 //! query.
 
 use crate::api_error::ApiError;
+use crate::service::email_service::{EMAIL_RETRY_BACKOFF_SECS, MAX_EMAIL_RETRIES};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 // ─── Channels ───────────────────────────────────────────────────────────────
@@ -169,19 +172,70 @@ impl ChannelSender for EmailSender {
             "content": [{ "type": "text/plain", "value": notification.message }],
         });
 
-        let response = self
-            .http
-            .post("https://api.sendgrid.com/v3/mail/send")
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ChannelDeliveryError(e.to_string()))?;
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_EMAIL_RETRIES {
+            let result = self
+                .http
+                .post("https://api.sendgrid.com/v3/mail/send")
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await;
 
-        if !response.status().is_success() {
-            return Err(ChannelDeliveryError(format!("SendGrid returned {}", response.status())));
+            match result {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    last_error = format!("SendGrid returned {}", response.status());
+                }
+                Err(e) => {
+                    last_error = e.to_string();
+                }
+            }
+
+            warn!(
+                recipient = %to_email,
+                subject = %notification.title,
+                attempt = attempt,
+                error = %last_error,
+                "Notification email send attempt failed"
+            );
+
+            if attempt < MAX_EMAIL_RETRIES {
+                let backoff_secs = EMAIL_RETRY_BACKOFF_SECS
+                    .get((attempt - 1) as usize)
+                    .copied()
+                    .unwrap_or(4);
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            }
         }
-        Ok(())
+
+        // Dead-letter permanently failed email to `failed_emails` (#1686)
+        error!(
+            recipient = %to_email,
+            subject = %notification.title,
+            attempts = MAX_EMAIL_RETRIES,
+            error = %last_error,
+            "Notification email exhausted all retries; writing to failed_emails"
+        );
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO failed_emails
+                (user_id, category, recipient, subject, html_body, text_body, attempts, last_error, failed_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            "#,
+        )
+        .bind(notification.user_id)
+        .bind(&notification.typ)
+        .bind(&to_email)
+        .bind(&notification.title)
+        .bind(&notification.message)
+        .bind(&notification.message)
+        .bind(MAX_EMAIL_RETRIES as i32)
+        .bind(&last_error)
+        .execute(db)
+        .await;
+
+        Err(ChannelDeliveryError(last_error))
     }
 }
 
