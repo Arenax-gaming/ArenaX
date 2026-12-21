@@ -83,6 +83,25 @@ pub enum RealtimeEvent {
         body: String,
         timestamp: String,
     },
+    /// Targeted rank-change notification delivered only to the affected player
+    /// (Issue #1687).
+    ///
+    /// Sent on the player's own `user:<uuid>` channel so only their sessions
+    /// receive it.  `old_rank` is `None` when the player enters the board for
+    /// the first time.  No event is sent when the rank is unchanged.
+    RankChanged {
+        /// The player whose rank changed.
+        player_id: Uuid,
+        /// Rank before this score update, or `None` for a first-time entry.
+        old_rank: Option<i32>,
+        /// Rank after this score update.
+        new_rank: i32,
+        /// Current Elo / score after the update.
+        score: i32,
+        /// Game category the leaderboard belongs to.
+        category: String,
+        timestamp: String,
+    },
 }
 
 /// One player's movement on the leaderboard.
