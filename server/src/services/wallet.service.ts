@@ -6,6 +6,7 @@ import { getDatabaseClient } from './database.service';
 import { HttpError } from '../utils/http-error';
 import { stellarService, SubmitWithRetryOptions } from './stellar.service';
 import { convertDateToUtc, isValidTimezone } from '../middleware/validate.middleware';
+import { walletEventsService } from './wallet-events.service';
 
 type LedgerBalanceKey = 'xlmBalance' | 'usdcBalance' | 'axBalance';
 type LedgerEscrowKey  = 'xlmEscrowed' | 'usdcEscrowed' | 'axEscrowed';
@@ -77,7 +78,7 @@ export class WalletService {
 
             const user = await (tx as any).user.findUnique({
                 where: { id: userId },
-                select: { isVerified: true }
+                select: { isVerified: true },
             });
             if (user && !user.isVerified) {
                 throw new HttpError(403, 'Email verification required');
@@ -101,11 +102,11 @@ export class WalletService {
                 data: { [bKey]: newBalance, [eKey]: newEscrow },
             });
 
-            return (tx as any).walletTransaction.create({
+            const walletTx = await (tx as any).walletTransaction.create({
                 data: {
                     userId,
                     idempotencyKey,
-                    type: TransactionType.ESCROW_LOCK,
+                    type:          TransactionType.ESCROW_LOCK,
                     currency,
                     amount,
                     balanceBefore: available,
@@ -115,6 +116,19 @@ export class WalletService {
                     matchId,
                 },
             });
+
+            await walletEventsService.append({
+                userId,
+                type:          'ESCROW_LOCK',
+                currency:      currency as string,
+                amount,
+                balanceBefore: available,
+                balanceAfter:  newBalance,
+                matchId,
+                idempotencyKey,
+            });
+
+            return walletTx;
         });
     }
 
@@ -150,11 +164,11 @@ export class WalletService {
                 data: { [bKey]: newBalance, [eKey]: newEscrow },
             });
 
-            return (tx as any).walletTransaction.create({
+            const walletTx = await (tx as any).walletTransaction.create({
                 data: {
                     userId,
                     idempotencyKey,
-                    type: TransactionType.ESCROW_RELEASE,
+                    type:          TransactionType.ESCROW_RELEASE,
                     currency,
                     amount,
                     balanceBefore: available,
@@ -164,6 +178,19 @@ export class WalletService {
                     matchId,
                 },
             });
+
+            await walletEventsService.append({
+                userId,
+                type:          'ESCROW_RELEASE',
+                currency:      currency as string,
+                amount,
+                balanceBefore: available,
+                balanceAfter:  newBalance,
+                matchId,
+                idempotencyKey,
+            });
+
+            return walletTx;
         });
     }
 
@@ -199,21 +226,36 @@ export class WalletService {
                 data: { [eKey]: newEscrow },
             });
 
-            return (tx as any).walletTransaction.create({
+            const walletTx = await (tx as any).walletTransaction.create({
                 data: {
                     userId,
                     idempotencyKey,
-                    type: TransactionType.ESCROW_SLASH,
+                    type:          TransactionType.ESCROW_SLASH,
                     currency,
                     amount,
                     balanceBefore: available,
-                    balanceAfter:  available,
+                    balanceAfter:  available,   // available balance unchanged for a slash
                     escrowBefore:  escrowed,
                     escrowAfter:   newEscrow,
                     matchId,
                     note,
                 },
             });
+
+            // For a slash the available balance is unchanged; both before and after are `available`
+            await walletEventsService.append({
+                userId,
+                type:          'ESCROW_SLASH',
+                currency:      currency as string,
+                amount,
+                balanceBefore: available,
+                balanceAfter:  available,
+                matchId,
+                idempotencyKey,
+                note,
+            });
+
+            return walletTx;
         });
     }
 
@@ -241,7 +283,7 @@ export class WalletService {
 
             const fromUser = await (tx as any).user.findUnique({
                 where: { id: fromUserId },
-                select: { isVerified: true }
+                select: { isVerified: true },
             });
             if (fromUser && !fromUser.isVerified) {
                 throw new HttpError(403, 'Email verification required');
@@ -273,7 +315,7 @@ export class WalletService {
 
             await (tx as any).walletTransaction.create({
                 data: {
-                    userId: fromUserId,
+                    userId:        fromUserId,
                     idempotencyKey: `${idempotencyKey}:debit`,
                     type,
                     currency,
@@ -286,11 +328,23 @@ export class WalletService {
                 },
             });
 
-            return (tx as any).walletTransaction.create({
+            // Debit-side event
+            await walletEventsService.append({
+                userId:        fromUserId,
+                type:          type as string,
+                currency:      currency as string,
+                amount,
+                balanceBefore: fromAvailable,
+                balanceAfter:  fromNewBalance,
+                idempotencyKey: `${idempotencyKey}:debit`,
+                note,
+            });
+
+            const creditTx = await (tx as any).walletTransaction.create({
                 data: {
-                    userId: toUserId,
+                    userId:        toUserId,
                     idempotencyKey: `${idempotencyKey}:credit`,
-                    type: TransactionType.CREDIT,
+                    type:          TransactionType.CREDIT,
                     currency,
                     amount,
                     balanceBefore: toAvailable,
@@ -300,6 +354,20 @@ export class WalletService {
                     note,
                 },
             });
+
+            // Credit-side event
+            await walletEventsService.append({
+                userId:        toUserId,
+                type:          'CREDIT',
+                currency:      currency as string,
+                amount,
+                balanceBefore: toAvailable,
+                balanceAfter:  toNewBalance,
+                idempotencyKey: `${idempotencyKey}:credit`,
+                note,
+            });
+
+            return creditTx;
         });
     }
 
@@ -402,7 +470,7 @@ export class WalletService {
                 data: { [bKey]: newBalance },
             });
 
-            return (tx as any).walletTransaction.create({
+            const walletTx = await (tx as any).walletTransaction.create({
                 data: {
                     userId,
                     idempotencyKey,
@@ -416,6 +484,19 @@ export class WalletService {
                     note,
                 },
             });
+
+            await walletEventsService.append({
+                userId,
+                type:          type as string,
+                currency:      currency as string,
+                amount,
+                balanceBefore: available,
+                balanceAfter:  newBalance,
+                idempotencyKey,
+                note,
+            });
+
+            return walletTx;
         });
     }
 }
