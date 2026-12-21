@@ -1,5 +1,7 @@
 export interface PublicProfile {
   id: string;
+  /** External gaming platforms linked to this profile (#1710). */
+  linkedAccounts?: Array<{ platform: 'xbox' | 'psn' | 'steam'; username: string }>;
   username: string;
   avatar?: string;
   bio?: string;

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import Link from "next/link";
 import { Tournament, TournamentStatus } from "@/types/tournament";
 import { getTournamentBannerUrl } from "@/lib/tournamentImageSizes";
@@ -99,7 +99,7 @@ export function TournamentCardWithQuickJoin({
       >
       <Card className="flex flex-col overflow-hidden transition-shadow hover:shadow-lg">
         <div className="relative h-36 w-full shrink-0 bg-muted">
-          <Image
+          <OptimisedImage
             src={getTournamentBannerUrl(tournament.id)}
             alt={`${tournament.name} banner`}
             fill

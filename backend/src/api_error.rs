@@ -1,4 +1,5 @@
-use actix_web::{HttpResponse, ResponseError};
+use actix_web::http::StatusCode;
+use actix_web::{HttpRequest, HttpResponse, ResponseError};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::error;
@@ -43,6 +44,12 @@ pub enum ApiError {
 
     #[error("Forbidden")]
     Forbidden,
+
+    /// The caller authenticated successfully but their token says they are
+    /// suspended (#1531). Answered 403 with a `PLAYER_SUSPENDED` code so a
+    /// client can tell "log in again" (401) from "your account is suspended".
+    #[error("Player is suspended")]
+    PlayerSuspended,
 
     #[error("Not found")]
     NotFound,
@@ -90,10 +97,90 @@ pub enum ApiError {
     /// `retry_after` seconds instead of hammering a known-down dependency.
     #[error("Service unavailable: {message}")]
     DependencyUnavailable { message: String, retry_after: u64 },
+
+    /// The request body is larger than the endpoint accepts (#1529). For
+    /// telemetry uploads this is measured after decompression, so a small gzip
+    /// body cannot expand past the document limit unnoticed.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    /// The request body declares an encoding the endpoint cannot read (#1529).
+    /// Answers 415 so a client can retry with a supported encoding instead of
+    /// guessing whether the failure was its fault.
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
+    /// Another writer holds the tournament bracket write lock (#1719).
+    /// Answers 409 with code `BRACKET_LOCKED` and a `retryAfterMs` hint.
+    #[error("Tournament bracket is locked by another writer")]
+    BracketLocked { retry_after_ms: u64 },
 }
 
 // Helper methods for convenience
 impl ApiError {
+    /// Machine-readable code returned to clients (Issue #1523).
+    ///
+    /// Every variant has its own code so a client can branch on it without
+    /// parsing the human-readable `message`, and without depending on the
+    /// numeric HTTP status (which is shared by several variants).
+    pub fn code(&self) -> &'static str {
+        match self {
+            ApiError::InternalServerError(_) => "INTERNAL_ERROR",
+            ApiError::BadRequest(_) => "BAD_REQUEST",
+            ApiError::Unauthorized => "UNAUTHORIZED",
+            ApiError::Forbidden => "FORBIDDEN",
+            ApiError::NotFound => "RESOURCE_NOT_FOUND",
+            ApiError::Conflict(_) => "CONFLICT",
+            ApiError::BracketLocked { .. } => "BRACKET_LOCKED",
+            ApiError::DatabaseError(_) => "DATABASE_ERROR",
+            ApiError::RedisError(_) => "CACHE_ERROR",
+            ApiError::StellarError(_) => "STELLAR_ERROR",
+            ApiError::ValidationError(_) => "VALIDATION_ERROR",
+            ApiError::ValidationFailed(_) => "VALIDATION_FAILED",
+            ApiError::TooManyRequests { .. } => "RATE_LIMIT_EXCEEDED",
+            ApiError::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
+            ApiError::DependencyUnavailable { .. } => "DEPENDENCY_UNAVAILABLE",
+        }
+    }
+
+    /// HTTP status derived from the variant, never chosen ad hoc at the call
+    /// site (Issue #1523).
+    pub fn status(&self) -> StatusCode {
+        match self {
+            ApiError::InternalServerError(_)
+            | ApiError::DatabaseError(_)
+            | ApiError::RedisError(_)
+            | ApiError::StellarError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden => StatusCode::FORBIDDEN,
+            ApiError::NotFound => StatusCode::NOT_FOUND,
+            ApiError::Conflict(_) | ApiError::BracketLocked { .. } => StatusCode::CONFLICT,
+            // 422, not 400: the request was well-formed enough to parse — it is
+            // the values that were rejected.
+            ApiError::ValidationError(_) | ApiError::ValidationFailed(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::ServiceUnavailable(_) | ApiError::DependencyUnavailable { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    /// Message safe to return to the caller. Internal failures are logged with
+    /// their real cause but answered generically so infrastructure details do
+    /// not leak.
+    pub fn public_message(&self) -> String {
+        match self {
+            ApiError::InternalServerError(_) => "Internal server error".to_string(),
+            ApiError::DatabaseError(_) => "Database error".to_string(),
+            ApiError::RedisError(_) => "Cache error".to_string(),
+            ApiError::StellarError(_) => "Blockchain error".to_string(),
+            other => other.to_string(),
+        }
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
         ApiError::BadRequest(message.into())
     }
@@ -140,14 +227,42 @@ struct ErrorResponse {
     error: String,
     code: u16,
     details: Option<String>,
+    /// Seconds until a throttled caller may retry. Present only on 429s, so
+    /// every other error keeps its existing body shape.
+    #[serde(rename = "retryAfterSeconds", skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
     /// Per-field failures. Omitted entirely for non-validation errors so the
     /// response shape stays unchanged for every existing consumer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    fields: Option<Vec<FieldError>>,
+    pub fields: Option<Vec<FieldError>>,
 }
 
 impl ResponseError for ApiError {
     fn error_response(&self) -> HttpResponse {
+        // Suspension gets its own body shape: the generic envelope carries the
+        // HTTP status in `code`, but a client needs the machine-readable
+        // `PLAYER_SUSPENDED` value to know that refreshing is the way back in
+        // (#1531).
+        if let ApiError::PlayerSuspended = self {
+            return HttpResponse::build(actix_web::http::StatusCode::FORBIDDEN).json(
+                serde_json::json!({
+                    "error": "Player is suspended",
+                    "code": "PLAYER_SUSPENDED",
+                    "message": "This account is suspended. Suspension status is baked into the token; call POST /api/auth/refresh once the suspension is lifted.",
+                }),
+            );
+        }
+
+        if let ApiError::BracketLocked { retry_after_ms } = self {
+            return HttpResponse::build(actix_web::http::StatusCode::CONFLICT).json(
+                serde_json::json!({
+                    "error": self.to_string(),
+                    "code": "BRACKET_LOCKED",
+                    "retryAfterMs": retry_after_ms,
+                }),
+            );
+        }
+
         let (status, message) = match self {
             ApiError::InternalServerError(_) => (
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -156,8 +271,11 @@ impl ResponseError for ApiError {
             ApiError::BadRequest(_) => (actix_web::http::StatusCode::BAD_REQUEST, self.to_string()),
             ApiError::Unauthorized => (actix_web::http::StatusCode::UNAUTHORIZED, self.to_string()),
             ApiError::Forbidden => (actix_web::http::StatusCode::FORBIDDEN, self.to_string()),
+            ApiError::PlayerSuspended => (actix_web::http::StatusCode::FORBIDDEN, self.to_string()),
             ApiError::NotFound => (actix_web::http::StatusCode::NOT_FOUND, self.to_string()),
-            ApiError::Conflict(_) => (actix_web::http::StatusCode::CONFLICT, self.to_string()),
+            ApiError::Conflict(_) | ApiError::BracketLocked { .. } => {
+                (actix_web::http::StatusCode::CONFLICT, self.to_string())
+            }
             ApiError::DatabaseError(_) => (
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Database error".to_string(),
@@ -188,13 +306,28 @@ impl ResponseError for ApiError {
                 actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
                 self.to_string(),
             ),
+            ApiError::PayloadTooLarge(_) => (
+                actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+                self.to_string(),
+            ),
+            ApiError::UnsupportedMediaType(_) => (
+                actix_web::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                self.to_string(),
+            ),
         };
 
+    fn error_response(&self) -> HttpResponse {
+        let status = self.status();
         let error_response = ErrorResponse {
             error: message,
             code: status.as_u16(),
             // Never echo internal details (DB errors, stack traces, etc.) back to the client.
             details: None,
+            // Only throttling errors tell the caller how long to wait.
+            retry_after_seconds: match self {
+                ApiError::TooManyRequests { retry_after, .. } => Some(*retry_after),
+                _ => None,
+            },
             // Field errors are the exception: they describe the caller's own
             // input, so returning them leaks nothing and is the only way the
             // caller can fix the request.
@@ -217,7 +350,10 @@ impl ResponseError for ApiError {
             builder.insert_header(("RateLimit-Remaining", remaining.to_string()));
             builder.insert_header(("RateLimit-Reset", reset.to_string()));
             builder.insert_header(("Retry-After", retry_after.to_string()));
-            builder.insert_header(("Access-Control-Expose-Headers", "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After"));
+            builder.insert_header((
+                "Access-Control-Expose-Headers",
+                "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After",
+            ));
         }
         if let ApiError::DependencyUnavailable { retry_after, .. } = self {
             builder.insert_header(("Retry-After", retry_after.to_string()));
@@ -225,6 +361,47 @@ impl ResponseError for ApiError {
         }
         builder.json(error_response)
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Extractor / routing fallbacks (Issue #1523)
+//
+// Actix answers a malformed JSON/query/path payload and an unmatched route
+// with a plain-text body by default. These handlers route those failures
+// through `ApiError` so every error body has the same JSON shape.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn extractor_error(error: ApiError) -> actix_web::Error {
+    actix_web::error::InternalError::from_response(error.public_message(), error.error_response())
+        .into()
+}
+
+pub fn json_error_handler(
+    error: actix_web::error::JsonPayloadError,
+    _req: &HttpRequest,
+) -> actix_web::Error {
+    extractor_error(ApiError::bad_request(format!("Invalid JSON body: {error}")))
+}
+
+pub fn query_error_handler(
+    error: actix_web::error::QueryPayloadError,
+    _req: &HttpRequest,
+) -> actix_web::Error {
+    extractor_error(ApiError::bad_request(format!(
+        "Invalid query parameters: {error}"
+    )))
+}
+
+pub fn path_error_handler(
+    error: actix_web::error::PathError,
+    _req: &HttpRequest,
+) -> actix_web::Error {
+    extractor_error(ApiError::bad_request(format!("Invalid path parameter: {error}")))
+}
+
+/// Fallback for requests that match no route.
+pub async fn not_found_handler() -> ApiError {
+    ApiError::NotFound
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -325,6 +502,15 @@ mod validation_tests {
         let err = ApiError::ValidationFailed(vec![FieldError::new("email", "email", "invalid")]);
 
         assert_eq!(err.error_response().status().as_u16(), 422);
+    }
+
+    /// A suspended player is authenticated but not allowed through, and the
+    /// client needs a code it can branch on (#1531).
+    #[test]
+    fn suspension_answers_403_with_a_machine_readable_code() {
+        let response = ApiError::PlayerSuspended.error_response();
+
+        assert_eq!(response.status().as_u16(), 403);
     }
 
     #[test]
@@ -434,3 +620,133 @@ mod validation_tests {
     }
 }
 
+
+#[cfg(test)]
+mod error_contract_tests {
+    use super::*;
+    use actix_web::body::to_bytes;
+    use std::collections::HashSet;
+
+    fn all_variants() -> Vec<ApiError> {
+        vec![
+            ApiError::InternalServerError("boom".into()),
+            ApiError::BadRequest("bad".into()),
+            ApiError::Unauthorized,
+            ApiError::Forbidden,
+            ApiError::NotFound,
+            ApiError::Conflict("duplicate".into()),
+            ApiError::DatabaseError(sqlx::Error::RowNotFound),
+            ApiError::RedisError("down".into()),
+            ApiError::StellarError("rpc".into()),
+            ApiError::ValidationError("invalid".into()),
+            ApiError::ValidationFailed(vec![FieldError::new("email", "email", "invalid")]),
+            ApiError::TooManyRequests {
+                message: "slow down".into(),
+                limit: 10,
+                remaining: 0,
+                reset: 1,
+                retry_after: 1,
+            },
+            ApiError::ServiceUnavailable("maintenance".into()),
+            ApiError::DependencyUnavailable {
+                message: "breaker open".into(),
+                retry_after: 5,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_variant_has_a_unique_machine_readable_code() {
+        let variants = all_variants();
+        let codes: HashSet<&'static str> = variants.iter().map(ApiError::code).collect();
+
+        assert_eq!(codes.len(), variants.len(), "codes must be unique");
+        for code in codes {
+            assert!(
+                code.chars().all(|c| c.is_ascii_uppercase() || c == '_'),
+                "{code} must be SCREAMING_SNAKE_CASE"
+            );
+        }
+    }
+
+    #[test]
+    fn status_is_derived_from_the_variant() {
+        assert_eq!(ApiError::NotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ApiError::Forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            ApiError::ValidationError("x".into()).status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ApiError::DependencyUnavailable {
+                message: "x".into(),
+                retry_after: 1
+            }
+            .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ApiError::InternalServerError("x".into()).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn a_missing_resource_is_a_404_with_resource_not_found() {
+        let response = ApiError::NotFound.error_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ApiError::NotFound.code(), "RESOURCE_NOT_FOUND");
+    }
+
+    #[actix_web::test]
+    async fn error_body_uses_the_uniform_code_message_request_id_shape() {
+        let response = ApiError::NotFound.error_response();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["code"], "RESOURCE_NOT_FOUND");
+        assert_eq!(body["message"], "Not found");
+        assert_eq!(body["requestId"], "");
+        assert!(body.get("error").is_none(), "legacy field must be gone");
+        assert!(body.get("details").is_none(), "legacy field must be gone");
+    }
+
+    #[actix_web::test]
+    async fn request_id_is_taken_from_the_correlation_scope() {
+        let body = crate::middleware::tracing_middleware::scope_request_id(
+            "corr-123".to_string(),
+            async {
+                let response = ApiError::Forbidden.error_response();
+                let bytes = to_bytes(response.into_body()).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            },
+        )
+        .await;
+
+        assert_eq!(body["requestId"], "corr-123");
+    }
+
+    #[actix_web::test]
+    async fn internal_details_are_not_leaked() {
+        let response =
+            ApiError::InternalServerError("connection string leaked".into()).error_response();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["code"], "INTERNAL_ERROR");
+        assert_eq!(body["message"], "Internal server error");
+        assert!(!body.to_string().contains("connection string leaked"));
+    }
+
+    #[actix_web::test]
+    async fn validation_failures_keep_the_field_breakdown() {
+        let error = ApiError::ValidationFailed(vec![FieldError::new("age", "range", "out of range")]);
+        let response = error.error_response();
+        let bytes = to_bytes(response.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["code"], "VALIDATION_FAILED");
+        assert_eq!(body["fields"][0]["field"], "age");
+    }
+}

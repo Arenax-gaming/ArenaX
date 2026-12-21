@@ -6,15 +6,17 @@
  * Displays an achievement-unlock overlay.
  * Respects the user's `prefers-reduced-motion` OS setting:
  *   - Full motion: scale + translate entrance + sparkle pings
- *   - Reduced motion: simple fade-in only
+ *   - Full motion also fires a rarity-scaled confetti burst from the card
+ *   - Reduced motion: simple fade-in plus a rarity-coloured glow flash
  *
  * In both modes the achievement title and rarity are always shown.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { AchievementFull } from '@/data/achievements';
-import { RarityIndicator } from './RarityIndicator';
+import { RarityIndicator, RARITY_CONFETTI } from './RarityIndicator';
+import { ConfettiBurst, type ConfettiOrigin } from './ConfettiBurst';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { useAnalytics } from '@/hooks/useAnalytics';
 
@@ -27,6 +29,16 @@ export function UnlockAnimation({ achievement, onClose }: UnlockAnimationProps) 
   const [visible, setVisible] = useState(false);
   const prefersReducedMotion = useReducedMotion();
   const { track } = useAnalytics();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [confettiOrigin, setConfettiOrigin] = useState<ConfettiOrigin | null>(null);
+
+  // Confetti burst from the card, density scaled by rarity. Reduced-motion
+  // users get a glow flash on the card instead (see style below).
+  useEffect(() => {
+    if (prefersReducedMotion || !cardRef.current) return;
+    const rect = cardRef.current.getBoundingClientRect();
+    setConfettiOrigin({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+  }, [prefersReducedMotion]);
 
   useEffect(() => {
     track("achievement_unlocked", {
@@ -71,8 +83,18 @@ export function UnlockAnimation({ achievement, onClose }: UnlockAnimationProps) 
         aria-hidden="true"
       />
 
+      {confettiOrigin && (
+        <ConfettiBurst rarity={achievement.rarity} origin={confettiOrigin} />
+      )}
+
       {/* Card */}
       <div
+        ref={cardRef}
+        style={
+          prefersReducedMotion && visible
+            ? { boxShadow: `0 0 32px 8px ${RARITY_CONFETTI[achievement.rarity].glow}` }
+            : undefined
+        }
         className={cn(
           'relative pointer-events-auto max-w-sm w-full mx-4 rounded-2xl border-2 p-6 shadow-2xl',
           'bg-card text-card-foreground',

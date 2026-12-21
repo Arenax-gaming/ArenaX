@@ -36,11 +36,32 @@ export function WalletDashboard() {
   const [initialReference, setInitialReference] = useState<string | null>(null);
   const [initialProvider, setInitialProvider] = useState<FiatProvider | null>(null);
 
+  // Top-up shortcut from an insufficient-funds error (#1703)
+  const [initialAmount, setInitialAmount] = useState<number | null>(null);
+  const [initialAsset, setInitialAsset] = useState<WalletAssetCode | null>(null);
+  const [returnTo, setReturnTo] = useState<string | null>(null);
+
   // Inspect return URLs on load — never treat return URL as proof of payment (#39)
   useEffect(() => {
     if (typeof window === "undefined") return;
 
     const params = new URLSearchParams(window.location.search);
+
+    if (params.get("deposit") === "1") {
+      const amt = Number(params.get("amount"));
+      const assetParam = params.get("asset");
+      const back = params.get("returnTo");
+      if (isFinite(amt) && amt > 0) setInitialAmount(amt);
+      if (assetParam === "XLM" || assetParam === "USDC" || assetParam === "ARENAX") {
+        setInitialAsset(assetParam);
+      }
+      // Only allow same-origin relative paths to avoid open redirects.
+      if (back && back.startsWith("/") && !back.startsWith("//")) setReturnTo(back);
+      setIsDepositOpen(true);
+      window.history.replaceState({}, document.title, window.location.pathname);
+      return;
+    }
+
     const ref = params.get("reference") || params.get("tx_ref");
     const prov = (params.get("provider") as FiatProvider) || "paystack";
 
@@ -90,6 +111,13 @@ export function WalletDashboard() {
       kind: "classic",
     });
     balancesQuery.refetch();
+
+    // Return to the tournament so the registration is retried automatically (#1703).
+    if (returnTo) {
+      const target = returnTo;
+      setReturnTo(null);
+      window.location.assign(target);
+    }
   };
 
   const handleVerifyHistoryItem = (reference: string, provider?: string) => {
@@ -206,6 +234,8 @@ export function WalletDashboard() {
         onRecordDeposit={handleRecordDeposit}
         initialReference={initialReference}
         initialProvider={initialProvider}
+        initialAmount={initialAmount}
+        initialAsset={initialAsset}
       />
 
       {/* Withdraw Modal with explicit confirmation before irreversible action (#39) */}

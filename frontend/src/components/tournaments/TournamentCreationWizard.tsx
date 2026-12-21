@@ -26,6 +26,12 @@ import {
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { api } from "@/lib/api";
+import {
+  TournamentRulesEditor,
+  TournamentRulesPreview,
+  parseRules,
+  serializeRules,
+} from "./TournamentRules";
 import type {
   TournamentType,
   TournamentVisibility,
@@ -552,13 +558,17 @@ export function TournamentCreationWizard() {
                 <label htmlFor="rules" className="text-sm font-medium">
                   Rules & Disconnect Policy
                 </label>
-                <textarea
+                <TournamentRulesEditor
                   id="rules"
-                  value={formData.rules}
-                  onChange={(e) => updateField("rules", e.target.value)}
-                  rows={3}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring resize-none"
+                  rules={parseRules(formData.rules)}
+                  onChange={(list) => updateField("rules", serializeRules(list))}
                 />
+                <div className="rounded-md border border-border bg-muted/20 p-3">
+                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Preview
+                  </p>
+                  <TournamentRulesPreview rules={parseRules(formData.rules)} />
+                </div>
               </div>
             </div>
           )}
@@ -764,6 +774,10 @@ export function TournamentCreationWizard() {
                     <p><span className="text-muted-foreground">Bracket:</span> {formData.tournamentType}</p>
                     <p><span className="text-muted-foreground">Max Players:</span> {formData.maxParticipants}</p>
                     <p><span className="text-muted-foreground">Match Format:</span> {formData.matchFormat}</p>
+                    <div>
+                      <span className="text-muted-foreground">Rules:</span>
+                      <TournamentRulesPreview rules={parseRules(formData.rules)} />
+                    </div>
                   </div>
                 </div>
 

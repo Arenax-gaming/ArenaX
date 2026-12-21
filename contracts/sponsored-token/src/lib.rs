@@ -7,6 +7,9 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
 
+mod allowance;
+pub use allowance::TournamentId;
+
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, String, Symbol,
 };
@@ -125,6 +128,101 @@ impl SponsoredToken {
         );
         env.events()
             .publish((symbol_short!("dist"), sponsor_id), amount);
+        next
+    }
+
+    /// Set `spender`'s global spending allowance for a sponsor's pool. Only
+    /// the token owner (the sponsor asset's issuer) may call this.
+    pub fn set_allowance(env: Env, sponsor_id: Symbol, spender: Address, amount: i128) {
+        let asset = load_sponsor(&env, &sponsor_id);
+        asset.issuer.require_auth();
+        if amount < 0 {
+            panic!("allowance must not be negative");
+        }
+        allowance::set_global(&env, &sponsor_id, &spender, amount);
+        env.events()
+            .publish((symbol_short!("allow"), sponsor_id, spender), amount);
+    }
+
+    /// Set `spender`'s allowance scoped to one tournament (#1699). Only the
+    /// token owner (the sponsor asset's issuer) may call this. Spending for
+    /// this tournament draws from this budget and never from the global one.
+    pub fn set_tournament_allowance(
+        env: Env,
+        sponsor_id: Symbol,
+        spender: Address,
+        tournament_id: TournamentId,
+        amount: i128,
+    ) {
+        let asset = load_sponsor(&env, &sponsor_id);
+        asset.issuer.require_auth();
+        if amount < 0 {
+            panic!("allowance must not be negative");
+        }
+        allowance::set_tournament(&env, &sponsor_id, &spender, tournament_id, amount);
+        env.events().publish(
+            (
+                Symbol::new(&env, "tournament_allowance_set"),
+                sponsor_id,
+            ),
+            (spender, tournament_id, amount),
+        );
+    }
+
+    pub fn allowance(env: Env, sponsor_id: Symbol, spender: Address) -> i128 {
+        allowance::global(&env, &sponsor_id, &spender)
+    }
+
+    /// Remaining tournament-scoped allowance, or `None` when unset (spends
+    /// for that tournament then fall back to the global allowance).
+    pub fn tournament_allowance(
+        env: Env,
+        sponsor_id: Symbol,
+        spender: Address,
+        tournament_id: TournamentId,
+    ) -> Option<i128> {
+        allowance::tournament(&env, &sponsor_id, &spender, tournament_id)
+    }
+
+    /// Spend sponsor tokens from the pool to `recipient` for a tournament,
+    /// charged against `spender`'s per-tournament allowance first and the
+    /// global allowance otherwise (#1699).
+    pub fn spend(
+        env: Env,
+        sponsor_id: Symbol,
+        spender: Address,
+        tournament_id: TournamentId,
+        recipient: Address,
+        amount: i128,
+    ) -> i128 {
+        spender.require_auth();
+        if amount <= 0 {
+            panic!("amount must be positive");
+        }
+        let mut asset = load_sponsor(&env, &sponsor_id);
+        if !trustline_open(&env, &sponsor_id, &recipient) {
+            panic!("recipient has no trustline");
+        }
+        if amount > asset.pool {
+            panic!("amount exceeds sponsor pool");
+        }
+        allowance::consume(&env, &sponsor_id, &spender, tournament_id, amount);
+        asset.pool -= amount;
+        let current: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Balance(sponsor_id.clone(), recipient.clone()))
+            .unwrap_or(0);
+        let next = current + amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::Sponsor(sponsor_id.clone()), &asset);
+        env.storage().persistent().set(
+            &DataKey::Balance(sponsor_id.clone(), recipient.clone()),
+            &next,
+        );
+        env.events()
+            .publish((symbol_short!("spend"), sponsor_id, tournament_id), amount);
         next
     }
 
@@ -261,6 +359,42 @@ mod test {
         assert_eq!(client.brand(&sponsor).pool, 990);
 
         assert!(client.try_distribute(&sponsor, &player, &991).is_err());
+    }
+
+    #[test]
+    fn tournament_allowance_is_scoped_and_falls_back_to_global() {
+        let env = Env::default();
+        let (client, _admin, issuer) = setup(&env);
+        let sponsor = symbol_short!("acme");
+        client.register_sponsor(
+            &sponsor,
+            &String::from_str(&env, "ACME"),
+            &String::from_str(&env, "Acme Cup"),
+            &String::from_str(&env, "https://cdn.example/acme.png"),
+            &String::from_str(&env, "#112233"),
+            &issuer,
+            &1_000,
+        );
+        let spender = Address::generate(&env);
+        let player = Address::generate(&env);
+        client.open_trustline(&sponsor, &player);
+
+        client.set_allowance(&sponsor, &spender, &100);
+        client.set_tournament_allowance(&sponsor, &spender, &7u64, &50);
+
+        // Tournament 7 draws from its own budget, not the global one.
+        client.spend(&sponsor, &spender, &7u64, &player, &40);
+        assert_eq!(client.tournament_allowance(&sponsor, &spender, &7u64), Some(10));
+        assert_eq!(client.allowance(&sponsor, &spender), 100);
+        assert!(client
+            .try_spend(&sponsor, &spender, &7u64, &player, &11)
+            .is_err());
+
+        // Unset tournament falls back to the global allowance.
+        client.spend(&sponsor, &spender, &8u64, &player, &60);
+        assert_eq!(client.allowance(&sponsor, &spender), 40);
+        assert_eq!(client.tournament_allowance(&sponsor, &spender, &8u64), None);
+        assert_eq!(client.balance(&sponsor, &player), 100);
     }
 
     #[test]

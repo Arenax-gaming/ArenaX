@@ -249,6 +249,50 @@ impl LeaderboardBroadcaster {
         }
     }
 
+    /// Sends a targeted `leaderboard:rank_changed` event directly to the
+    /// affected player's WebSocket connection(s) (Issue #1687).
+    ///
+    /// This is distinct from [`Self::publish_changes`], which fans a delta out
+    /// to every client subscribed to the category channel.  Here, only the one
+    /// player who moved receives the event — no other connected clients see it.
+    ///
+    /// The method is a no-op when `old_rank == Some(new_rank)` so callers do
+    /// not have to check before calling, matching the acceptance criterion
+    /// "no event is sent when the rank is unchanged".
+    pub async fn publish_rank_changed_to_player(
+        &self,
+        player_id: Uuid,
+        old_rank: Option<i32>,
+        new_rank: i32,
+        score: i32,
+        category: &str,
+    ) {
+        // Guard: skip when nothing actually moved.
+        if old_rank == Some(new_rank) {
+            return;
+        }
+
+        let event = RealtimeEvent::RankChanged {
+            player_id,
+            old_rank,
+            new_rank,
+            score,
+            category: category.to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+        };
+
+        self.event_bus.publish_to_user(player_id, &event).await;
+
+        debug!(
+            %player_id,
+            ?old_rank,
+            new_rank,
+            score,
+            category,
+            "Published leaderboard:rank_changed to player"
+        );
+    }
+
     async fn emit(&self, category: &str, changes: Vec<RankChange>) {
         if changes.is_empty() {
             return;

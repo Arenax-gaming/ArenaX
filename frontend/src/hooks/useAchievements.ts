@@ -8,6 +8,7 @@ import {
 } from '@/types/achievement'
 import { API_BASE } from '@/lib/constants'
 import { api } from '@/lib/api'
+import { useNotifications } from '@/contexts/NotificationContext'
 
 export const useAchievements = () => {
   return useQuery({
@@ -44,7 +45,19 @@ export const useShareAchievement = () => {
 }
 
 export const useCheckAchievements = () => {
+  const { addToast } = useNotifications()
   return useMutation({
+    // Each unlock fires an achievement toast, which bursts rarity-scaled confetti.
+    onSuccess: (events: AchievementUnlockedEvent[]) => {
+      events.forEach((event) =>
+        addToast({
+          type: 'success',
+          title: 'Achievement unlocked',
+          message: `${event.achievementName} (+${event.points} pts)`,
+          achievementRarity: event.rarity ?? 'common',
+        }),
+      )
+    },
     mutationFn: ({
       eventType,
       eventData,

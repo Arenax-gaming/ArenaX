@@ -5,7 +5,7 @@ import { useDropzone, FileRejection, Accept } from 'react-dropzone';
 import { UploadCloud, File as FileIcon, X, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from './Button';
-import NextImage from 'next/image';
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 interface FileUploadProps {
   onFileAccepted: (file: File) => void;
@@ -168,7 +168,7 @@ export function FileUpload({
     <div className={cn('space-y-2', className)}>
       {preview && file ? (
         <div className="relative group w-32 h-32 rounded-full overflow-hidden border-2 border-muted-foreground/20">
-          <NextImage src={preview} alt="File preview" fill style={{ objectFit: 'cover' }} />
+          <OptimisedImage src={preview} alt="File preview" fill style={{ objectFit: 'cover' }} />
           <div className="absolute inset-0 bg-black/50 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
             <Button
               variant="destructive"

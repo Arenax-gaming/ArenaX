@@ -26,6 +26,7 @@ interface UseCollaborationWebSocketReturn {
   channel: CollaborationChannel | null;
   events: CollaborationEvent[];
   sendEvent: (event: Omit<CollaborationEvent, "timestamp" | "userId">) => void;
+  broadcastSyncLive: (liveTimestamp: number) => void;
   connectionError: string | null;
   reconnect: () => void;
   disconnect: () => void;
@@ -92,12 +93,22 @@ export function useCollaborationWebSocket({
   const sendEvent = useCallback(
     (event: Omit<CollaborationEvent, "timestamp" | "userId">) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-
-      // Events are only dispatched over a real WebSocket connection.
-      // When the backend is wired up, serialise and send here:
-      // wsRef.current.send(JSON.stringify({ ...event, timestamp: Date.now() }));
+      wsRef.current.send(JSON.stringify({ ...event, timestamp: Date.now() }));
     },
     []
+  );
+
+  /** Broadcast a `sync:live` intent so co-spectators jump to the live position. */
+  const broadcastSyncLive = useCallback(
+    (liveTimestamp: number) => {
+      if (!channelId) return;
+      sendEvent({
+        type: CollaborationEventType.SYNC_LIVE,
+        channelId,
+        liveTimestamp,
+      } as Omit<CollaborationEvent, "timestamp" | "userId">);
+    },
+    [channelId, sendEvent]
   );
 
   useEffect(() => {
@@ -115,6 +126,7 @@ export function useCollaborationWebSocket({
     channel,
     events,
     sendEvent,
+    broadcastSyncLive,
     connectionError,
     reconnect,
     disconnect,

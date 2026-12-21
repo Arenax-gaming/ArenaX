@@ -38,6 +38,143 @@ interface ValidationError {
 }
 
 // ---------------------------------------------------------------------------
+// Timezone validation & UTC conversion helpers
+// ---------------------------------------------------------------------------
+
+const HAS_EXPLICIT_OFFSET = /(?:Z|[+-]\d{2}:\d{2})$/i;
+
+/**
+ * Validate whether a string is a recognised IANA timezone identifier
+ * (e.g. `UTC`, `Africa/Lagos`, `America/New_York`).
+ */
+export function isValidTimezone(tz: string): boolean {
+  if (!tz || typeof tz !== 'string') return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Convert a date/datetime string interpreted in the given IANA `timezone`
+ * (defaulting to `UTC`) into a UTC `Date` instance.
+ *
+ * - If `dateStr` already carries an explicit offset (`Z` or `±HH:MM`), it is
+ *   parsed directly.
+ * - Otherwise it is treated as wall-clock time in `timezone` and shifted to UTC.
+ */
+export function convertDateToUtc(dateStr: string, timezone: string = 'UTC'): Date {
+  if (!isValidTimezone(timezone)) {
+    throw new Error(`Unrecognised timezone "${timezone}". Provide a valid IANA timezone (e.g. "UTC", "Africa/Lagos").`);
+  }
+
+  if (HAS_EXPLICIT_OFFSET.test(dateStr)) {
+    const parsed = new Date(dateStr);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new Error(`Invalid date value "${dateStr}"`);
+    }
+    return parsed;
+  }
+
+  // Parse naive ISO-like date: YYYY-MM-DD or YYYY-MM-DDTHH:mm[:ss[.sss]]
+  const match = dateStr.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/
+  );
+  if (!match) {
+    const fallback = new Date(dateStr);
+    if (Number.isNaN(fallback.getTime())) {
+      throw new Error(`Invalid date value "${dateStr}"`);
+    }
+    return fallback;
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = match[4] !== undefined ? Number(match[4]) : 0;
+  const minute = match[5] !== undefined ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  const ms = match[7] !== undefined ? Number(match[7].padEnd(3, '0')) : 0;
+
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+
+  if (timezone === 'UTC' || timezone === 'Etc/UTC') {
+    return new Date(utcGuess);
+  }
+
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+
+  const parts = formatter.formatToParts(new Date(utcGuess));
+  const getPart = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+
+  const tzHour = getPart('hour') === 24 ? 0 : getPart('hour');
+  const tzAsUtc = Date.UTC(
+    getPart('year'),
+    getPart('month') - 1,
+    getPart('day'),
+    tzHour,
+    getPart('minute'),
+    getPart('second'),
+    ms
+  );
+
+  const offsetMs = tzAsUtc - utcGuess;
+  return new Date(utcGuess - offsetMs);
+}
+
+/**
+ * Express middleware that validates an optional `timezone` query parameter
+ * (defaulting to `UTC`) and converts `from`, `to`, `startDate`, and `endDate`
+ * query parameters to UTC ISO strings before passing control to route handlers.
+ */
+export function validateDateRangeTimezone(req: Request, res: Response, next: NextFunction): void {
+  const rawTimezone = req.query.timezone;
+  const timezone = typeof rawTimezone === 'string' && rawTimezone.trim() !== ''
+    ? rawTimezone.trim()
+    : 'UTC';
+
+  if (!isValidTimezone(timezone)) {
+    res.status(400).json({
+      error: 'Invalid timezone',
+      code: 'INVALID_TIMEZONE',
+      message: `Unrecognised timezone "${timezone}". Please provide a valid IANA timezone (e.g. "UTC", "Africa/Lagos").`,
+    });
+    return;
+  }
+
+  const dateFields = ['from', 'to', 'startDate', 'endDate'] as const;
+  for (const field of dateFields) {
+    const raw = req.query[field];
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      try {
+        (req.query as Record<string, unknown>)[field] = convertDateToUtc(raw.trim(), timezone).toISOString();
+      } catch (err: any) {
+        res.status(400).json({
+          error: 'Invalid date parameter',
+          code: 'INVALID_DATE',
+          message: err?.message ?? `Invalid date value for "${field}"`,
+        });
+        return;
+      }
+    }
+  }
+
+  (req.query as Record<string, unknown>).timezone = timezone;
+  next();
+}
+
+// ---------------------------------------------------------------------------
 // Middleware factory
 // ---------------------------------------------------------------------------
 
@@ -138,11 +275,31 @@ export const commonSchemas = {
   /** Sort direction */
   sortOrder: z.enum(['asc', 'desc']).default('desc'),
 
-  /** Date range filter */
-  dateRange: z.object({
-    startDate: z.string().datetime().optional(),
-    endDate: z.string().datetime().optional(),
-  }),
+  /** Date range filter with optional IANA timezone support (defaults to UTC) */
+  dateRange: z
+    .object({
+      from: z.string().optional(),
+      to: z.string().optional(),
+      startDate: z.string().optional(),
+      endDate: z.string().optional(),
+      timezone: z
+        .string()
+        .default('UTC')
+        .refine((tz) => isValidTimezone(tz), {
+          message: 'Unrecognised timezone. Provide a valid IANA timezone (e.g. "UTC", "Africa/Lagos").',
+        }),
+    })
+    .transform((data) => {
+      const tz = data.timezone || 'UTC';
+      return {
+        ...data,
+        timezone: tz,
+        ...(data.from ? { from: convertDateToUtc(data.from, tz).toISOString() } : {}),
+        ...(data.to ? { to: convertDateToUtc(data.to, tz).toISOString() } : {}),
+        ...(data.startDate ? { startDate: convertDateToUtc(data.startDate, tz).toISOString() } : {}),
+        ...(data.endDate ? { endDate: convertDateToUtc(data.endDate, tz).toISOString() } : {}),
+      };
+    }),
 
   /** Wallet address (alphanumeric, 56 chars typical of Stellar) */
   walletAddress: z.string().regex(/^[A-Z0-9]{56}$/, 'Invalid wallet address format'),

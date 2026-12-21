@@ -127,3 +127,13 @@ export interface SettingsExport {
   exportedAt: string;
   settings: Partial<UserSettings>;
 }
+// ─── Linked gaming platform accounts (#1710) ─────────────────────────────────
+
+export type LinkedPlatform = "xbox" | "psn" | "steam";
+
+export interface LinkedAccount {
+  platform: LinkedPlatform;
+  platformUserId: string;
+  username: string;
+  linkedAt: string;
+}

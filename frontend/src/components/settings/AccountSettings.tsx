@@ -4,7 +4,12 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Eye, EyeOff, Shield, Mail, User, Lock, Check, ChevronRight } from "lucide-react";
+import {
+  Eye, EyeOff, Shield, Mail, User, Lock, Check,
+  ChevronRight, Monitor, LogOut, Trash2, Download,
+  AlertTriangle,
+} from "lucide-react";
+import { formatDistanceToNow } from "date-fns";
 import {
   Card,
   CardContent,
@@ -13,7 +18,7 @@ import {
   CardDescription,
 } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
-import { useAuth } from "@/hooks/useAuth";
+import { useAuth, useAuthSessions } from "@/hooks/useAuth";
 import {
   Form,
   FormControl,
@@ -27,6 +32,11 @@ import {
   type AccountSettingsFormData,
 } from "@/lib/validations/auth";
 import type { AccountSettings as AccountSettingsType } from "@/types/settings";
+import {
+  useDeleteAccount,
+  DELETION_REASONS,
+  type DeletionReason,
+} from "@/hooks/useSettings";
 
 interface AccountSettingsProps {
   settings: AccountSettingsType;
@@ -390,7 +400,127 @@ export function AccountSettings({
             </div>
           </form>
         </Form>
+
+        <ActiveSessions />
       </CardContent>
     </Card>
+  );
+}
+
+/** Cross-device session list with remote logout (#1705). */
+export function ActiveSessions() {
+  const {
+    sessions,
+    isLoading,
+    error,
+    revokeSession,
+    revokeOtherSessions,
+    isRevoking,
+  } = useAuthSessions();
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const sorted = [...sessions].sort((a, b) =>
+    a.is_current === b.is_current
+      ? new Date(b.last_active_at).getTime() - new Date(a.last_active_at).getTime()
+      : a.is_current
+        ? -1
+        : 1,
+  );
+  const hasOthers = sessions.some((s) => !s.is_current);
+
+  const run = async (fn: () => Promise<unknown>) => {
+    setActionError(null);
+    try {
+      await fn();
+    } catch {
+      setActionError("Could not log out the session. Please try again.");
+    }
+  };
+
+  const lastActive = (iso: string) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "Unknown" : formatDistanceToNow(d, { addSuffix: true });
+  };
+
+  return (
+    <section aria-labelledby="active-sessions-heading" className="mt-8 pt-6 border-t space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 id="active-sessions-heading" className="text-sm font-semibold">
+            Active sessions
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Devices currently signed in to your account.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          disabled={!hasOthers || isRevoking}
+          onClick={() => run(() => revokeOtherSessions())}
+        >
+          <LogOut className="h-4 w-4 mr-1" />
+          Log out all other devices
+        </Button>
+      </div>
+
+      {actionError && (
+        <p role="alert" className="text-sm text-destructive">
+          {actionError}
+        </p>
+      )}
+
+      {isLoading ? (
+        <p className="text-sm text-muted-foreground">Loading sessions...</p>
+      ) : error ? (
+        <p role="alert" className="text-sm text-destructive">
+          Failed to load sessions.
+        </p>
+      ) : sorted.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No active sessions.</p>
+      ) : (
+        <ul className="space-y-2" aria-label="Active sessions">
+          {sorted.map((s) => (
+            <li
+              key={s.id}
+              data-current={s.is_current || undefined}
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 ${
+                s.is_current ? "border-primary bg-primary/5" : ""
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <Monitor className="h-5 w-5 text-muted-foreground shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-sm font-medium truncate">
+                    {s.device_name || "Unknown device"}
+                    {s.is_current && (
+                      <span className="ml-2 rounded bg-primary px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white">
+                        This device
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {s.ip_address || "Unknown IP"} &middot; {s.location || "Unknown location"} &middot;{" "}
+                    {s.is_current ? "Active now" : `Last active ${lastActive(s.last_active_at)}`}
+                  </p>
+                </div>
+              </div>
+              {!s.is_current && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isRevoking}
+                  onClick={() => run(() => revokeSession(s.id))}
+                >
+                  Log out this device
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

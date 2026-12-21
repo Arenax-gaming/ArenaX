@@ -1,10 +1,9 @@
-import { ExternalLink } from "lucide-react";
 import {
   formatStroops,
   isPrizeDistribution,
-  stellarExplorerUrl,
   type StellarTransactionRecord,
 } from "@/lib/stellarExplorer";
+import { StellarExplorerLink } from "./StellarExplorerLink";
 
 interface StellarTransactionListProps {
   transactions: StellarTransactionRecord[];
@@ -31,20 +30,12 @@ export function StellarTransactionList({
               {isPrizeDistribution(tx) ? "Prize distribution" : "Entry fee"} ·{" "}
               {formatStroops(tx.amount, tx.asset_code)}
             </p>
-            <p className="truncate font-mono text-xs text-muted-foreground">
-              {tx.transaction_hash}
-            </p>
+            <StellarExplorerLink
+              hash={tx.transaction_hash}
+              href={tx.explorer_url}
+              className="text-xs"
+            />
           </div>
-          <a
-            href={tx.explorer_url ?? stellarExplorerUrl(tx.transaction_hash)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-cyan-700 hover:underline"
-            aria-label={`View transaction ${tx.transaction_hash} on Stellar explorer`}
-          >
-            Explorer
-            <ExternalLink className="h-3 w-3" />
-          </a>
         </li>
       ))}
     </ul>

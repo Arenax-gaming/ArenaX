@@ -20,6 +20,7 @@ import {
   useNotifications,
   AppNotification,
 } from '@/hooks/useNotifications';
+import { useRespondToCoOrganiserInvite } from '@/hooks/useTournaments';
 
 // ─── Emoji icon per notification type ────────────────────────────────────────
 
@@ -30,6 +31,50 @@ const TYPE_ICONS: Record<AppNotification['type'], string> = {
   system: '🔔',
   achievement: '🎖️',
 };
+
+// ─── Co-organiser invite actions (issue #1709) ───────────────────────────────
+
+function CoOrganiserInviteActions({
+  notification: n,
+  onMarkRead,
+}: {
+  notification: AppNotification;
+  onMarkRead: (id: string) => void;
+}) {
+  const respond = useRespondToCoOrganiserInvite();
+  const invite = n.coOrganiserInvite;
+  if (!invite || n.read) return null;
+
+  const handle = (accept: boolean) =>
+    respond.mutate(
+      { tournamentId: invite.tournamentId, accept },
+      { onSuccess: () => onMarkRead(n.id) },
+    );
+
+  return (
+    <div className="mt-2 flex gap-2">
+      <button
+        type="button"
+        onClick={() => handle(true)}
+        disabled={respond.isPending}
+        className="rounded bg-primary px-2 py-1 text-xs font-medium text-primary-foreground disabled:opacity-50"
+      >
+        Accept
+      </button>
+      <button
+        type="button"
+        onClick={() => handle(false)}
+        disabled={respond.isPending}
+        className="rounded border px-2 py-1 text-xs font-medium hover:bg-accent disabled:opacity-50"
+      >
+        Decline
+      </button>
+      {respond.isError && (
+        <span className="text-xs text-destructive">Failed, try again</span>
+      )}
+    </div>
+  );
+}
 
 // ─── Individual notification row ──────────────────────────────────────────────
 
@@ -63,6 +108,7 @@ function NotificationItem({
         </p>
         <p className="truncate text-muted-foreground mt-0.5">{n.body}</p>
         <p className="mt-1 text-xs text-muted-foreground">{timeAgo}</p>
+        <CoOrganiserInviteActions notification={n} onMarkRead={onMarkRead} />
       </div>
 
       {/* Mark-read button */}

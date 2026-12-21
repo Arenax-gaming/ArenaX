@@ -13,6 +13,7 @@ import { metricsMiddleware } from './middleware/metrics.middleware';
 import { apiVersionMiddleware } from './middleware/api-version.middleware';
 import { apiVersionRegistry } from './config/api-versions';
 import routes from './routes/index';
+import featureFlagRoutes from './routes/feature-flag.routes';
 import { getEnv } from './config/env';
 import { getGraphQLExecutor } from './graphql/server';
 import rateLimit from 'express-rate-limit';
@@ -27,7 +28,9 @@ import xss from 'xss-clean';
 // @ts-ignore
 import hpp from 'hpp';
 import { setupSwagger, setupRedoc } from './openapi/swagger';
-import { logger } from './services/logger.service';
+import { logger, initSentry, sentryRequestHandler, sentryErrorHandler } from './services/logger.service';
+import { dedupMiddleware } from './middleware/dedup.middleware';
+import { geoIpMiddleware, initGeoIpDatabase, scheduleWeeklyMaxMindUpdate } from './middleware/geo-ip.middleware';
 
 // ── #1384: CORS per-environment hardening ─────────────────────────────────────
 // Production only allows origins listed in ARENAX_ALLOWED_ORIGINS env var.
@@ -58,11 +61,18 @@ const buildAllowedOrigins = (isProductionLike: boolean): string[] => {
 };
 
 export const createApp = (): Express => {
+    initSentry();
+    void initGeoIpDatabase();
+    scheduleWeeklyMaxMindUpdate();
+
     const app: Express = express();
     const env = getEnv();
     const { isProductionLike } = env;
     const allowedOrigins = buildAllowedOrigins(isProductionLike);
     const cspConnectSources = [...new Set(["'self'", ...allowedOrigins])];
+
+    // Sentry request handler MUST be the first middleware applied (#1691)
+    app.use(sentryRequestHandler());
 
     configurePassport(passport);
 
@@ -102,7 +112,7 @@ export const createApp = (): Express => {
         },
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token', 'X-Request-ID'],
         optionsSuccessStatus: 204,
     }));
     app.use(
@@ -115,7 +125,7 @@ export const createApp = (): Express => {
             },
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token'],
+            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token', 'X-Request-ID'],
             optionsSuccessStatus: 204,
         })
     );
@@ -189,6 +199,8 @@ export const createApp = (): Express => {
 
     app.use(requestIdMiddleware);
     app.use(correlationMiddleware);
+    app.use(geoIpMiddleware);
+    app.use(dedupMiddleware);
     app.use(requestLogger());
     app.use(localeMiddleware);
     app.use(passport.initialize());
@@ -205,6 +217,7 @@ export const createApp = (): Express => {
     });
 
     app.use('/api', routes);
+    app.use('/feature-flags', featureFlagRoutes);
 
     const graphql = getGraphQLExecutor();
     graphql.mount(app);
@@ -215,6 +228,7 @@ export const createApp = (): Express => {
     // Mount Redoc
     setupRedoc(app);
 
+    app.use(sentryErrorHandler());
     app.use(errorHandler);
 
     return app;

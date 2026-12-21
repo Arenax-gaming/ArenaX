@@ -17,11 +17,13 @@ import {
 import { WalletAssetCode, WalletBalances, WithdrawRequest } from "@/lib/wallet/types";
 import { withdrawSchema, type WithdrawFormData } from "@/lib/validations/wallet";
 import { handleFocusTrap, restoreFocus, announce } from "@/lib/accessibility";
+import { StellarQRScannerModal } from "@/components/stellar/StellarQRScannerModal";
 import {
   AlertCircle,
   ArrowLeft,
   CheckCircle,
   Clock,
+  QrCode,
   ShieldAlert,
   X,
   ExternalLink,
@@ -55,6 +57,8 @@ export function WithdrawModal({
   const [step, setStep] = useState<WithdrawStep>("intent");
   const [confirmedPayload, setConfirmedPayload] = useState<WithdrawRequest | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Destination QR scanning (#1670)
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -94,7 +98,7 @@ export function WithdrawModal({
     if (!open) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && step !== "submitting") {
+      if (e.key === "Escape" && step !== "submitting" && !scannerOpen) {
         handleClose();
       } else if (modalRef.current) {
         handleFocusTrap(e, modalRef.current);
@@ -103,7 +107,7 @@ export function WithdrawModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, step]);
+  }, [open, step, scannerOpen]);
 
   if (!open) return null;
 
@@ -166,6 +170,17 @@ export function WithdrawModal({
 
   const handleCancelConfirmation = () => {
     setStep("intent");
+  };
+
+  // Validated QR payload → destination input (#1670)
+  const handleAddressScanned = (address: string) => {
+    setScannerOpen(false);
+    form.setValue("destination", address, {
+      shouldValidate: true,
+      shouldDirty: true,
+      shouldTouch: true,
+    });
+    announce("Destination address filled from QR code", "polite");
   };
 
   return (
@@ -292,7 +307,7 @@ export function WithdrawModal({
                   )}
                 />
 
-                {/* Destination */}
+                {/* Destination — manual entry or QR scan (#1670) */}
                 <FormField
                   control={form.control}
                   name="destination"
@@ -300,18 +315,32 @@ export function WithdrawModal({
                     <FormItem>
                       <FormLabel htmlFor="withdraw-destination-input">Destination Address</FormLabel>
                       <FormControl>
-                        <Input
-                          {...field}
-                          id="withdraw-destination-input"
-                          placeholder="G..."
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck="false"
-                          error={!!form.formState.errors.destination}
-                          className="h-11 font-mono text-xs sm:text-sm"
-                        />
+                        <div className="flex items-stretch gap-2">
+                          <Input
+                            {...field}
+                            id="withdraw-destination-input"
+                            placeholder="G..."
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck="false"
+                            error={!!form.formState.errors.destination}
+                            className="h-11 flex-1 font-mono text-xs sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setScannerOpen(true)}
+                            aria-label="Scan destination address QR code"
+                            aria-haspopup="dialog"
+                            title="Scan a Stellar address QR code"
+                            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                          >
+                            <QrCode className="h-5 w-5" aria-hidden="true" />
+                          </button>
+                        </div>
                       </FormControl>
-                      <FormDescription>Valid Stellar public key (starts with G)</FormDescription>
+                      <FormDescription>
+                        Valid Stellar public key (starts with G) — or scan the recipient wallet&apos;s QR code.
+                      </FormDescription>
                       <FormMessage />
                     </FormItem>
                   )}
@@ -504,6 +533,13 @@ export function WithdrawModal({
             </>
           )}
         </div>
+
+        {/* Camera QR scanner for the destination address (#1670) */}
+        <StellarQRScannerModal
+          open={scannerOpen}
+          onClose={() => setScannerOpen(false)}
+          onAddress={handleAddressScanned}
+        />
       </div>
     </div>
   );

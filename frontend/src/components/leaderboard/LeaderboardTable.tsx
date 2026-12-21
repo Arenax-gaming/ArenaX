@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, CSSProperties } from 'react';
-import Image from 'next/image';
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { ChevronUp, ChevronDown } from 'lucide-react';
 import { FixedSizeList, ListChildComponentProps } from 'react-window';
 import { useVirtualScrollAnalytics } from '@/hooks/useVirtualScrollAnalytics';
 import { ReputationBalanceValue } from '@/components/profile/ReputationBalance';
+import { PlayerReputationBadge } from '@/components/profile/ReputationBadge';
 
 export interface LeaderboardEntry {
   rank: number;
@@ -84,7 +85,7 @@ function LeaderboardRow({
       {/* Player */}
       <div className="flex-1 flex items-center gap-3 px-4 py-2 min-w-0">
         {entry.avatar ? (
-          <Image
+          <OptimisedImage variant="avatar"
             src={entry.avatar}
             alt={entry.username}
             width={32}
@@ -99,6 +100,7 @@ function LeaderboardRow({
         <span className="font-medium text-sm text-foreground truncate">
           {entry.username}
         </span>
+        <PlayerReputationBadge userId={entry.userId} className="shrink-0" />
       </div>
 
       {/* Points */}

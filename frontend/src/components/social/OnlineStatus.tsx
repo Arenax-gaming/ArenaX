@@ -1,7 +1,7 @@
 "use client";
 
 import { cn } from "@/lib/utils";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import type { UserStatus } from "@/types/social";
 
 const statusConfig: Record<UserStatus, { label: string; color: string; bgColor: string }> = {
@@ -138,7 +138,7 @@ export function AvatarWithStatus({
         )}
       >
         {avatar ? (
-          <Image
+          <OptimisedImage variant="avatar"
             src={avatar}
             alt={username}
             width={size === 'sm' ? 32 : size === 'md' ? 40 : 56}

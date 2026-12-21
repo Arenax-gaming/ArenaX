@@ -21,6 +21,7 @@ import { TournamentDetailSkeleton } from "@/components/common/PageSkeleton";
 import { getActiveSponsors } from "@/components/sponsors/TournamentSponsorBadges";
 import { SponsorCarousel } from "@/components/sponsors/SponsorCarousel";
 import { StellarPrizePoolCard } from "@/components/stellar/StellarPrizePoolCard";
+import { TournamentCoView } from "@/components/tournaments/TournamentCoView";
 
 export function TournamentDetailsPageClient() {
   const params = useParams();
@@ -235,6 +236,9 @@ export function TournamentDetailsPageClient() {
         <div className="space-y-6">
           <JoinTournamentButton tournament={tournament} partyId={partyId} />
           <StellarPrizePoolCard tournamentId={tournament.id} />
+          {user?.id && user.id === tournament.createdBy && (
+            <TournamentCoView tournamentId={tournament.id} isOwner />
+          )}
           <div className="sticky top-24 rounded-[32px] border border-border bg-white p-6 shadow-sm">
             <h3 className="font-semibold text-foreground">Quick Stats</h3>
             <div className="mt-5 space-y-4">

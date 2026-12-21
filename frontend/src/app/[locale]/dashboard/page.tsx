@@ -1,7 +1,7 @@
 "use client";
 
 import { Suspense, useMemo } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
@@ -82,7 +82,7 @@ export default function DashboardPage() {
       <div className="flex items-center gap-4">
         <div className="h-12 w-12 rounded-full bg-muted border-2 border-primary/20 overflow-hidden flex items-center justify-center shrink-0">
           {user.avatar ? (
-            <Image
+            <OptimisedImage variant="avatar"
               src={user.avatar}
               alt={user.username}
               width={48}

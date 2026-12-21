@@ -249,6 +249,9 @@ pub struct TournamentService {
     state_backend: Option<crate::service::distributed_tournament_state::TournamentStateBackend>,
     instance_id: String,
     sponsored_tokens: Option<Arc<crate::service::sponsored_tokens::SponsoredTokens>>,
+    /// Push delivery for auto-scheduled match slots (#1720). Without one,
+    /// notifications fall back to in-app rows.
+    push_service: Option<Arc<crate::service::PushNotificationService>>,
 }
 
 impl TournamentService {
@@ -263,7 +266,16 @@ impl TournamentService {
             state_backend: None,
             instance_id: format!("tournament-{}", Uuid::new_v4()),
             sponsored_tokens: None,
+            push_service: None,
         }
+    }
+
+    pub fn with_push_notifications(
+        mut self,
+        push_service: Arc<crate::service::PushNotificationService>,
+    ) -> Self {
+        self.push_service = Some(push_service);
+        self
     }
 
     pub fn with_sponsored_tokens(
@@ -383,7 +395,12 @@ impl TournamentService {
 
         let result = match job.job_type.as_str() {
             "generate_bracket" => {
-                self.generate_tournament_bracket(tournament_id).await?;
+                let lock = self.acquire_bracket_write_lock(tournament_id).await?;
+                let result = self
+                    .versioned_bracket_write(tournament_id, self.generate_tournament_bracket(tournament_id))
+                    .await;
+                self.release_bracket_write_lock(lock).await;
+                result?;
                 serde_json::json!({ "tournament_id": tournament_id, "status": "done" })
             }
             "distribute_prizes" => {
@@ -515,7 +532,7 @@ impl TournamentService {
             SELECT t.*, COUNT(tp.id) as current_participants
             FROM tournaments t
             LEFT JOIN tournament_participants tp ON t.id = tp.tournament_id
-            WHERE ($1::text IS NULL OR t.status = $1::tournament_status)
+            WHERE ($1::int4 IS NULL OR t.status = $1)
             AND ($2::text IS NULL OR t.game = $2)
             GROUP BY t.id
             ORDER BY t.created_at DESC
@@ -535,7 +552,7 @@ impl TournamentService {
             r#"
             SELECT COUNT(*) as count
             FROM tournaments t
-            WHERE ($1::text IS NULL OR t.status = $1::tournament_status)
+            WHERE ($1::int4 IS NULL OR t.status = $1)
             AND ($2::text IS NULL OR t.game = $2)
             "#,
             status_filter.map(|s| s as i32),
@@ -1450,7 +1467,50 @@ impl TournamentService {
     async fn start_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
         let seeding = crate::orchestrator::SeedingEngine::new(self.db_pool.clone());
         seeding.seed_and_generate_bracket(tournament_id).await?;
+        self.spawn_tournament_start_notifications(tournament_id);
         Ok(())
+    }
+
+    /// Tells every active participant the tournament has started (#1682).
+    /// Runs in the background so the status change isn't held up by push
+    /// delivery; sends fan out concurrently, capped at `FAN_OUT_CONCURRENCY`.
+    fn spawn_tournament_start_notifications(&self, tournament_id: Uuid) {
+        use crate::service::notification_service::{fan_out_notifications, FAN_OUT_CONCURRENCY};
+
+        let pool = self.db_pool.clone();
+        let push = self
+            .push_service
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::service::PushNotificationService::new(None)));
+        tokio::spawn(async move {
+            let players: Vec<Uuid> = match sqlx::query_scalar(
+                "SELECT user_id FROM tournament_participants WHERE tournament_id = $1 AND status = $2",
+            )
+            .bind(tournament_id)
+            .bind(ParticipantStatus::Active)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(players) => players,
+                Err(error) => {
+                    tracing::error!(%tournament_id, %error, "could not load players for start notifications");
+                    return;
+                }
+            };
+
+            fan_out_notifications("tournament_started", players, FAN_OUT_CONCURRENCY, move |user_id| {
+                let (pool, push) = (pool.clone(), push.clone());
+                async move {
+                    let mut data = HashMap::new();
+                    data.insert("type".to_string(), "tournament_started".to_string());
+                    data.insert("tournament_id".to_string(), tournament_id.to_string());
+                    push.notify_user(&pool, user_id, "Tournament started", "Your tournament has started.", data)
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await;
+        });
     }
 
     async fn complete_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
@@ -2168,7 +2228,243 @@ impl TournamentService {
     /// Transitions the tournament to `InProgress` (generating the initial
     /// bracket if not already done) and marks the current pending round as
     /// `InProgress`.
+    // ── Bracket write serialization (#1719) ─────────────────────────────────
+
+    /// Take `bracket:{tournament_id}:write_lock`. A concurrent writer gets
+    /// 409 `BRACKET_LOCKED` with a `retryAfterMs` hint.
+    async fn acquire_bracket_write_lock(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<Option<crate::service::distributed_tournament_state::BracketLock>, ApiError> {
+        use crate::service::distributed_tournament_state::BracketLockError;
+        let Some(backend) = &self.state_backend else {
+            return Ok(None);
+        };
+        match backend.acquire_bracket_lock(tournament_id).await {
+            Ok(lock) => Ok(Some(lock)),
+            Err(BracketLockError::Locked { retry_after_ms }) => {
+                Err(ApiError::BracketLocked { retry_after_ms })
+            }
+            Err(BracketLockError::Redis(message)) => Err(ApiError::RedisError(message)),
+        }
+    }
+
+    /// Release the bracket lock. Called on every path, success or error; a
+    /// failed release is only logged since the TTL frees the lock anyway.
+    async fn release_bracket_write_lock(
+        &self,
+        lock: Option<crate::service::distributed_tournament_state::BracketLock>,
+    ) {
+        let (Some(backend), Some(lock)) = (&self.state_backend, lock) else {
+            return;
+        };
+        if let Err(error) = backend.release_bracket_lock(&lock).await {
+            tracing::warn!(tournament_id = %lock.tournament_id, ?error, "bracket lock release failed");
+        }
+    }
+
+    /// Run a bracket mutation under the optimistic-lock guard: the bracket
+    /// version read before the write must still be current afterwards,
+    /// which catches writers that bypassed the Redis lock.
+    async fn versioned_bracket_write<F>(&self, tournament_id: Uuid, write: F) -> Result<(), ApiError>
+    where
+        F: std::future::Future<Output = Result<(), ApiError>>,
+    {
+        sqlx::query(
+            "INSERT INTO tournament_brackets (tournament_id) VALUES ($1) ON CONFLICT (tournament_id) DO NOTHING",
+        )
+        .bind(tournament_id)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        let version: i64 = sqlx::query_scalar(
+            "SELECT version FROM tournament_brackets WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        write.await?;
+
+        let bumped = sqlx::query(
+            "UPDATE tournament_brackets SET version = version + 1, updated_at = NOW() WHERE tournament_id = $1 AND version = $2",
+        )
+        .bind(tournament_id)
+        .bind(version)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        if bumped.rows_affected() == 0 {
+            tracing::error!(%tournament_id, expected_version = version, "concurrent bracket write detected");
+            return Err(ApiError::conflict(
+                "Tournament bracket was modified concurrently; reload and retry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Advance the bracket, serialized by the distributed bracket write lock.
     pub async fn advance_bracket(&self, tournament_id: Uuid) -> Result<(), ApiError> {
+        let lock = self.acquire_bracket_write_lock(tournament_id).await?;
+        let result = self
+            .versioned_bracket_write(tournament_id, self.advance_bracket_unlocked(tournament_id))
+            .await;
+        self.release_bracket_write_lock(lock).await;
+        result
+    }
+
+    // ── Automated match scheduling (#1720) ──────────────────────────────────
+
+    /// Schedule the playable matches of `round_id` one interval apart,
+    /// starting one interval from now. Byes are not given a slot and matches
+    /// an admin has overridden keep their time. Returns the number of
+    /// playable matches in the round. Tournaments without
+    /// `auto_schedule_interval_minutes` are left for manual scheduling.
+    async fn auto_schedule_round(&self, tournament_id: Uuid, round_id: Uuid) -> Result<usize, ApiError> {
+        let interval: Option<i32> = sqlx::query_scalar(
+            "SELECT auto_schedule_interval_minutes FROM tournament_schedule_config WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?
+        .flatten();
+
+        let rows = sqlx::query(
+            r#"
+            SELECT m.id, m.player1_id, m.player2_id, o.scheduled_time AS override_time
+            FROM tournament_matches m
+            LEFT JOIN tournament_match_schedule_overrides o ON o.match_id = m.id
+            WHERE m.round_id = $1 AND m.player2_id IS NOT NULL
+            ORDER BY m.match_number ASC
+            "#,
+        )
+        .bind(round_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        let Some(interval) = interval.filter(|m| *m > 0) else {
+            return Ok(rows.len());
+        };
+        let step = chrono::Duration::minutes(interval as i64);
+        let mut slot = Utc::now() + step;
+
+        for row in &rows {
+            let match_id: Uuid = row.get("id");
+            let player1: Uuid = row.get("player1_id");
+            let player2: Option<Uuid> = row.get("player2_id");
+            let override_time: Option<DateTime<Utc>> = row.get("override_time");
+            let time = if let Some(t) = override_time {
+                t
+            } else {
+                sqlx::query("UPDATE tournament_matches SET scheduled_time = $1, updated_at = NOW() WHERE id = $2")
+                    .bind(slot)
+                    .bind(match_id)
+                    .execute(&self.db_pool)
+                    .await
+                    .map_err(ApiError::database_error)?;
+                let t = slot;
+                slot += step;
+                t
+            };
+
+            for player in std::iter::once(player1).chain(player2) {
+                self.notify_match_slot(tournament_id, match_id, player, time).await;
+            }
+        }
+
+        tracing::info!(%tournament_id, %round_id, interval_minutes = interval, matches = rows.len(), "auto-scheduled round");
+        Ok(rows.len())
+    }
+
+    async fn notify_match_slot(&self, tournament_id: Uuid, match_id: Uuid, user_id: Uuid, time: DateTime<Utc>) {
+        let fallback;
+        let push = match &self.push_service {
+            Some(push) => push.as_ref(),
+            None => {
+                fallback = crate::service::PushNotificationService::new(None);
+                &fallback
+            }
+        };
+        let mut data = HashMap::new();
+        data.insert("type".to_string(), "tournament_match_scheduled".to_string());
+        data.insert("tournament_id".to_string(), tournament_id.to_string());
+        data.insert("match_id".to_string(), match_id.to_string());
+        data.insert("scheduled_time".to_string(), time.to_rfc3339());
+        let body = format!("Your next tournament match starts at {}", time.format("%Y-%m-%d %H:%M UTC"));
+        if let Err(error) = push
+            .notify_user(&self.db_pool, user_id, "Match scheduled", &body, data)
+            .await
+        {
+            tracing::warn!(%user_id, %match_id, %error, "match slot notification failed");
+        }
+    }
+
+    /// Set or clear (`None`) the auto-scheduling interval for a tournament.
+    pub async fn set_auto_schedule_interval(
+        &self,
+        tournament_id: Uuid,
+        interval_minutes: Option<i32>,
+    ) -> Result<(), ApiError> {
+        if matches!(interval_minutes, Some(m) if m <= 0) {
+            return Err(ApiError::bad_request("auto_schedule_interval_minutes must be positive"));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO tournament_schedule_config (tournament_id, auto_schedule_interval_minutes)
+            VALUES ($1, $2)
+            ON CONFLICT (tournament_id) DO UPDATE
+            SET auto_schedule_interval_minutes = EXCLUDED.auto_schedule_interval_minutes,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(tournament_id)
+        .bind(interval_minutes)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        Ok(())
+    }
+
+    /// Admin override of an auto-scheduled match time. The override is
+    /// recorded so later auto-scheduling keeps this time; auto-scheduling
+    /// itself stays enabled.
+    pub async fn override_match_schedule(
+        &self,
+        match_id: Uuid,
+        scheduled_time: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
+        let updated = sqlx::query(
+            "UPDATE tournament_matches SET scheduled_time = $1, updated_at = NOW() WHERE id = $2",
+        )
+        .bind(scheduled_time)
+        .bind(match_id)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::not_found("Tournament match not found"));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO tournament_match_schedule_overrides (match_id, scheduled_time)
+            VALUES ($1, $2)
+            ON CONFLICT (match_id) DO UPDATE
+            SET scheduled_time = EXCLUDED.scheduled_time, overridden_at = NOW()
+            "#,
+        )
+        .bind(match_id)
+        .bind(scheduled_time)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        Ok(())
+    }
+
+    async fn advance_bracket_unlocked(&self, tournament_id: Uuid) -> Result<(), ApiError> {
         let tournament = self.get_tournament_by_id(tournament_id).await?;
 
         match tournament.status {
@@ -2204,35 +2500,53 @@ impl TournamentService {
                 .await
                 .map_err(|e| ApiError::database_error(e))?;
 
-                let advanced = sqlx::query!(
-                    r#"
-                    UPDATE tournament_rounds
-                    SET status = $1, started_at = $2
-                    WHERE id = (
-                        SELECT id FROM tournament_rounds
-                        WHERE tournament_id = $3 AND status = $4
-                        ORDER BY round_number ASC
-                        LIMIT 1
-                    )
-                    RETURNING id
-                    "#,
-                    RoundStatus::InProgress as _,
-                    Utc::now(),
-                    tournament_id,
-                    RoundStatus::Pending as _,
-                )
-                .fetch_optional(&self.db_pool)
-                .await
-                .map_err(|e| ApiError::database_error(e))?;
-
-                if advanced.is_none() {
-                    // No pending rounds left — complete the tournament
-                    self.update_tournament_status(
+                loop {
+                    let advanced = sqlx::query!(
+                        r#"
+                        UPDATE tournament_rounds
+                        SET status = $1, started_at = $2
+                        WHERE id = (
+                            SELECT id FROM tournament_rounds
+                            WHERE tournament_id = $3 AND status = $4
+                            ORDER BY round_number ASC
+                            LIMIT 1
+                        )
+                        RETURNING id
+                        "#,
+                        RoundStatus::InProgress as _,
+                        Utc::now(),
                         tournament_id,
-                        TournamentStatus::Completed,
+                        RoundStatus::Pending as _,
                     )
-                    .await?;
-                    tracing::info!(tournament_id = %tournament_id, "Tournament completed after final round");
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| ApiError::database_error(e))?;
+
+                    let Some(round) = advanced else {
+                        // No pending rounds left — complete the tournament
+                        self.update_tournament_status(
+                            tournament_id,
+                            TournamentStatus::Completed,
+                        )
+                        .await?;
+                        tracing::info!(tournament_id = %tournament_id, "Tournament completed after final round");
+                        break;
+                    };
+
+                    // Auto-schedule the new round; a round of only byes has
+                    // nothing to play, so complete it and move to the next.
+                    let playable = self.auto_schedule_round(tournament_id, round.id).await?;
+                    if playable > 0 {
+                        break;
+                    }
+                    sqlx::query("UPDATE tournament_rounds SET status = $1, completed_at = $2 WHERE id = $3")
+                        .bind(RoundStatus::Completed)
+                        .bind(Utc::now())
+                        .bind(round.id)
+                        .execute(&self.db_pool)
+                        .await
+                        .map_err(ApiError::database_error)?;
+                    tracing::info!(%tournament_id, round_id = %round.id, "skipped bye-only round");
                 }
             }
             _ => {
@@ -2783,7 +3097,6 @@ impl TournamentService {
                 "#,
                 tournament_id,
                 participant.user_id,
-                participant.user_id,
                 MatchStatus::Completed as _
             )
             .fetch_one(&self.db_pool)
@@ -3262,10 +3575,11 @@ impl TournamentService {
             MIN(tp.registered_at) as first_registration,
             MAX(tp.registered_at) as last_registration,
             COUNT(CASE WHEN tp.entry_fee_paid THEN 1 END) as paid_registrations,
-            COUNT(CASE WHEN tp.status = 'active' THEN 1 END) as active_participants
+            COUNT(CASE WHEN tp.status = $2 THEN 1 END) as active_participants
             FROM tournament_participants tp
             WHERE tp.tournament_id = $1"#,
-            tournament_id
+            tournament_id,
+            ParticipantStatus::Active as i32
         )
         .fetch_one(&self.db_pool)
         .await

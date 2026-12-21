@@ -3,6 +3,7 @@ import {
     getAdminStatus,
     listDisputes,
     resolveDispute,
+    bulkCloseDisputes,
     getDisputeEvidenceSignedUrl,
     listAuditLogs,
     replayPayment,
@@ -41,11 +42,16 @@ import {
 } from '../controllers/refund.controller';
 import { authenticateJWT, restrictTo, restrictToScope } from '../middleware/auth.middleware';
 import requireConfirmationForBulk from '../middleware/confirm.middleware';
+import { requireSuperAdmin } from '../middleware/authorization.middleware';
+import { impersonateUser } from '../controllers/auth.controller';
 import { adminRateLimiter } from '../middleware/rate-limit.middleware';
 
 const router: Router = Router();
 
-router.use(adminRateLimiter, authenticateJWT, restrictTo('ADMIN'));
+router.use(adminRateLimiter, authenticateJWT, restrictTo('ADMIN', 'SUPER_ADMIN'));
+
+// Support tooling: SUPER_ADMIN-only user impersonation (#1695)
+router.post('/impersonate/:userId', requireSuperAdmin, impersonateUser);
 
 router.get('/status', getAdminStatus);
 // Request a confirmation token for destructive/bulk actions
@@ -71,6 +77,9 @@ router.post('/moderation/review', restrictToScope('MODERATION:REVIEW'), reviewCo
 // System
 router.get('/system/health', getSystemHealth);
 router.get('/disputes', listDisputes);
+// Manual admin-triggered bulk closure of stale disputes (#1651).
+// Registered before the parameterised /disputes/:id/... routes.
+router.post('/disputes/bulk-close', restrictToScope('DISPUTES:WRITE'), bulkCloseDisputes);
 router.post('/disputes/:id/resolve', resolveDispute);
 // Signed, time-limited access to private dispute evidence (#1570)
 router.get('/disputes/:id/evidence-url', getDisputeEvidenceSignedUrl);

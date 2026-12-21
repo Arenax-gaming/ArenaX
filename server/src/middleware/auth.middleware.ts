@@ -177,8 +177,8 @@ export const restrictToScope = (requiredScope: string) => (req: Request, _res: R
         return next(new HttpError(401, 'Unauthorized'));
     }
 
-    // Admin role gets full access
-    if (req.user.role === 'ADMIN') return next();
+    // Admin roles get full access
+    if (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') return next();
 
     const scopes = roleScopes[req.user.role] || [];
     if (!scopes.includes(requiredScope)) {
@@ -194,8 +194,8 @@ export const restrictToScopes = (requiredScopes: string[], requireAll = false) =
         return next(new HttpError(401, 'Unauthorized'));
     }
 
-    // Admin role gets full access
-    if (req.user.role === 'ADMIN') return next();
+    // Admin roles get full access
+    if (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') return next();
 
     const scopes = roleScopes[req.user.role] || [];
     

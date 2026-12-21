@@ -1,8 +1,9 @@
+use crate::auth::device_service::{device_id_from_fingerprint, DEVICE_FINGERPRINT_HEADER};
 use crate::auth::jwt_service::Claims;
 use actix_web::{
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
-    error::ErrorForbidden,
-    Error, HttpMessage,
+    error::{ErrorForbidden, InternalError},
+    Error, HttpMessage, HttpResponse,
 };
 use chrono::{DateTime, Utc};
 use futures::future::LocalBoxFuture;
@@ -492,6 +493,115 @@ impl PermissionAuditLogger {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Device binding for session tokens (#1717)
+// ---------------------------------------------------------------------------
+
+/// How long a session may keep working after its device fingerprint first
+/// stops matching the `device_id` claim (minor drift such as a browser update).
+pub const DEVICE_FINGERPRINT_GRACE_SECS: i64 = 5 * 60;
+
+/// Outcome of checking a request's fingerprint against its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceCheck {
+    /// Token is not device-bound, or the fingerprint matches.
+    Match,
+    /// Fingerprint differs but the session is still inside the grace window.
+    WithinGrace,
+    /// Fingerprint differs (or is missing) and the grace window has elapsed.
+    Mismatch,
+}
+
+/// Tracks, per session, when a fingerprint mismatch was first observed so a
+/// drifting fingerprint is tolerated for `DEVICE_FINGERPRINT_GRACE_SECS`.
+#[derive(Debug, Default)]
+pub struct DeviceBindingGuard {
+    first_mismatch: RwLock<HashMap<String, DateTime<Utc>>>,
+}
+
+impl DeviceBindingGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process-wide guard shared by the auth middlewares.
+    pub fn global() -> &'static DeviceBindingGuard {
+        static GUARD: std::sync::OnceLock<DeviceBindingGuard> = std::sync::OnceLock::new();
+        GUARD.get_or_init(DeviceBindingGuard::new)
+    }
+
+    /// Compare the token's `device_id` with the fingerprint presented on this
+    /// request (raw, as sent in `X-Device-Fingerprint`).
+    pub fn check(
+        &self,
+        claims: &Claims,
+        presented_fingerprint: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> DeviceCheck {
+        let Some(bound) = claims.device_id.as_deref() else {
+            return DeviceCheck::Match;
+        };
+        let presented = presented_fingerprint.and_then(device_id_from_fingerprint);
+        if presented.as_deref() == Some(bound) {
+            return DeviceCheck::Match;
+        }
+
+        let first_seen = {
+            let mut map = self
+                .first_mismatch
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // Opportunistically drop entries far past their window.
+            map.retain(|_, t| (now - *t).num_seconds() <= DEVICE_FINGERPRINT_GRACE_SECS * 12);
+            *map.entry(claims.session_id.clone()).or_insert(now)
+        };
+        let within_grace = (now - first_seen).num_seconds() <= DEVICE_FINGERPRINT_GRACE_SECS;
+
+        warn!(
+            user_id = %claims.sub,
+            session_id = %claims.session_id,
+            token_device_id = %bound,
+            request_device_id = %presented.as_deref().unwrap_or("<missing>"),
+            within_grace,
+            "Device fingerprint mismatch on session token"
+        );
+
+        if within_grace {
+            DeviceCheck::WithinGrace
+        } else {
+            DeviceCheck::Mismatch
+        }
+    }
+}
+
+/// Enforce device binding for an authenticated request. Returns a 401
+/// `DEVICE_MISMATCH` error when the fingerprint no longer matches the token's
+/// `device_id` claim and the grace window has elapsed.
+pub fn enforce_device_binding(req: &ServiceRequest, claims: &Claims) -> Result<(), Error> {
+    let presented = req
+        .headers()
+        .get(DEVICE_FINGERPRINT_HEADER)
+        .and_then(|v| v.to_str().ok());
+    match DeviceBindingGuard::global().check(claims, presented, Utc::now()) {
+        DeviceCheck::Match | DeviceCheck::WithinGrace => Ok(()),
+        DeviceCheck::Mismatch => Err(device_mismatch_error()),
+    }
+}
+
+/// The 401 `DEVICE_MISMATCH` response.
+pub fn device_mismatch_error() -> Error {
+    let body = serde_json::json!({
+        "error": "Unauthorized",
+        "code": "DEVICE_MISMATCH",
+        "message": "This session token was issued to a different device",
+    });
+    InternalError::from_response(
+        "DEVICE_MISMATCH",
+        HttpResponse::Unauthorized().json(body),
+    )
+    .into()
+}
+
+// ---------------------------------------------------------------------------
 // 6. Actix-web Middleware Integration
 // ---------------------------------------------------------------------------
 
@@ -556,6 +666,10 @@ where
         Box::pin(async move {
             let claims_opt = req.extensions().get::<Claims>().cloned();
 
+            if let Some(claims) = claims_opt.as_ref() {
+                enforce_device_binding(&req, claims)?;
+            }
+
             let (user_id, roles) = match claims_opt {
                 Some(claims) => (Some(claims.sub), claims.roles),
                 None => (None, vec!["guest".to_string()]),
@@ -575,6 +689,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bound_claims(fingerprint: &str) -> Claims {
+        Claims {
+            sub: "user-1".into(),
+            exp: 0,
+            iat: 0,
+            jti: "jti-1".into(),
+            token_type: crate::auth::jwt_service::TokenType::Access,
+            device_id: device_id_from_fingerprint(fingerprint),
+            session_id: "session-1".into(),
+            roles: vec!["user".into()],
+            suspended: false,
+        }
+    }
+
+    #[test]
+    fn device_binding_matches_same_fingerprint() {
+        let guard = DeviceBindingGuard::new();
+        let claims = bound_claims("fp-a");
+        assert_eq!(guard.check(&claims, Some("fp-a"), Utc::now()), DeviceCheck::Match);
+    }
+
+    #[test]
+    fn device_binding_unbound_token_always_matches() {
+        let guard = DeviceBindingGuard::new();
+        let mut claims = bound_claims("fp-a");
+        claims.device_id = None;
+        assert_eq!(guard.check(&claims, None, Utc::now()), DeviceCheck::Match);
+    }
+
+    #[test]
+    fn device_binding_grace_then_mismatch() {
+        let guard = DeviceBindingGuard::new();
+        let claims = bound_claims("fp-a");
+        let t0 = Utc::now();
+        assert_eq!(guard.check(&claims, Some("fp-b"), t0), DeviceCheck::WithinGrace);
+        let t1 = t0 + chrono::Duration::seconds(DEVICE_FINGERPRINT_GRACE_SECS - 1);
+        assert_eq!(guard.check(&claims, Some("fp-b"), t1), DeviceCheck::WithinGrace);
+        let t2 = t0 + chrono::Duration::seconds(DEVICE_FINGERPRINT_GRACE_SECS + 1);
+        assert_eq!(guard.check(&claims, Some("fp-b"), t2), DeviceCheck::Mismatch);
+        // The original device keeps working.
+        assert_eq!(guard.check(&claims, Some("fp-a"), t2), DeviceCheck::Match);
+    }
 
     #[test]
     fn test_fine_grained_permission_matching() {

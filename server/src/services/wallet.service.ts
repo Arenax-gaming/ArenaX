@@ -1,8 +1,11 @@
 import { Decimal } from '@prisma/client/runtime/library';
 import { $Enums, Currency } from '@prisma/client';
 const TransactionType = $Enums.TransactionType;
+import { Transaction, FeeBumpTransaction } from '@stellar/stellar-sdk';
 import { getDatabaseClient } from './database.service';
 import { HttpError } from '../utils/http-error';
+import { stellarService, SubmitWithRetryOptions } from './stellar.service';
+import { convertDateToUtc, isValidTimezone } from '../middleware/validate.middleware';
 
 type LedgerBalanceKey = 'xlmBalance' | 'usdcBalance' | 'axBalance';
 type LedgerEscrowKey  = 'xlmEscrowed' | 'usdcEscrowed' | 'axEscrowed';
@@ -300,10 +303,62 @@ export class WalletService {
         });
     }
 
-    /** Get full transaction history for a user. */
-    async getTransactionHistory(userId: string, currency?: Currency) {
+    /**
+     * Submit an on-chain Stellar payout or deposit transaction with automatic
+     * retry, jitter, sequence refresh, and permanent-failure queueing.
+     */
+    async submitStellarTransaction(
+        tx: Transaction | FeeBumpTransaction,
+        userId: string,
+        type: string = 'WALLET_TX',
+        options: Omit<SubmitWithRetryOptions, 'userId' | 'type'> = {},
+    ) {
+        return stellarService.submitTransactionWithRetry(tx, {
+            ...options,
+            userId,
+            type,
+        });
+    }
+
+    /**
+     * Get full transaction history for a user, with optional date range filtering
+     * and IANA timezone support (defaults to UTC).
+     */
+    async getTransactionHistory(
+        userId: string,
+        currency?: Currency,
+        dateRange?: { from?: string | Date; to?: string | Date; timezone?: string },
+    ) {
+        const where: Record<string, any> = {
+            userId,
+            ...(currency ? { currency } : {}),
+        };
+
+        if (dateRange && (dateRange.from || dateRange.to)) {
+            const tz = dateRange.timezone || 'UTC';
+            if (!isValidTimezone(tz)) {
+                throw new HttpError(
+                    400,
+                    `Unrecognised timezone "${tz}". Please provide a valid IANA timezone (e.g. "UTC", "Africa/Lagos").`,
+                );
+            }
+
+            const createdAt: Record<string, Date> = {};
+            if (dateRange.from) {
+                createdAt.gte = dateRange.from instanceof Date
+                    ? dateRange.from
+                    : convertDateToUtc(dateRange.from, tz);
+            }
+            if (dateRange.to) {
+                createdAt.lte = dateRange.to instanceof Date
+                    ? dateRange.to
+                    : convertDateToUtc(dateRange.to, tz);
+            }
+            where.createdAt = createdAt;
+        }
+
         return (this.db as any).walletTransaction.findMany({
-            where: { userId, ...(currency ? { currency } : {}) },
+            where,
             orderBy: { createdAt: 'desc' },
         });
     }

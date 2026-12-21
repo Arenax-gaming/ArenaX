@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import Image from 'next/image';
+import { OptimisedImage } from '@/components/atoms/OptimisedImage';
 import Link from 'next/link';
 import { PublicProfile } from '../../types/profile';
+import { PlayerReputationBadge } from './ReputationBadge';
 import { Button } from '../ui/Button';
 import { Card, CardContent } from '../ui/Card';
 import { 
@@ -18,8 +19,10 @@ import {
   Github,
   Twitch,
   Copy,
-  Check
+  Check,
+  BadgeCheck
 } from 'lucide-react';
+import { LINKED_ACCOUNTS_STORAGE_KEY } from '../../hooks/useSettings';
 
 interface ProfileHeaderProps {
   user: PublicProfile;
@@ -39,6 +42,22 @@ export function ProfileHeader({
   onMessage,
 }: ProfileHeaderProps) {
   const [copied, setCopied] = useState(false);
+
+  // Platform verification badge (#1710): server-provided linked accounts, or
+  // the owner's locally cached links from settings.
+  const [ownerLinkedCount, setOwnerLinkedCount] = useState(0);
+  React.useEffect(() => {
+    if (!isOwner || typeof window === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(LINKED_ACCOUNTS_STORAGE_KEY);
+      setOwnerLinkedCount(raw ? (JSON.parse(raw) as unknown[]).length : 0);
+    } catch {
+      setOwnerLinkedCount(0);
+    }
+  }, [isOwner]);
+  const isPlatformVerified = user.linkedAccounts !== undefined
+    ? user.linkedAccounts.length > 0
+    : ownerLinkedCount > 0;
   
   const joinDate = new Date(user.createdAt).toLocaleDateString('en-US', {
     year: 'numeric',
@@ -128,7 +147,8 @@ export function ProfileHeader({
           <div className="absolute -top-16 left-6">
             <div className="relative">
               {user.avatar ? (
-                <Image
+                <OptimisedImage
+                  variant="avatar"
                   src={user.avatar}
                   alt={`${user.username}'s avatar`}
                   width={128}
@@ -161,7 +181,18 @@ export function ProfileHeader({
             <div className="flex-1 min-w-0">
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 mb-3">
                 <h1 className="text-3xl font-bold truncate">{user.username}</h1>
+                {isPlatformVerified && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-1 text-xs font-medium text-primary"
+                    title="Linked a verified gaming platform account"
+                    data-testid="profile-verified-badge"
+                  >
+                    <BadgeCheck className="h-3.5 w-3.5" />
+                    Verified
+                  </span>
+                )}
                 <div className="flex items-center gap-2">
+                  <PlayerReputationBadge userId={user.id} />
                   <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${eloTier.color} bg-current/10`}>
                     <Trophy className="h-3 w-3 mr-1" />
                     {eloTier.tier}

@@ -11,7 +11,10 @@ import type {
   ThemeSettings,
   ValidationError,
   SettingsExport,
+  LinkedAccount,
+  LinkedPlatform,
 } from "@/types/settings";
+import { API_BASE } from "@/lib/constants";
 import {
   encryptSettingsText,
   decryptSettingsText,
@@ -429,5 +432,326 @@ export function useSettings() {
     importSettings,
     downloadSettings,
     getFieldError,
+  };
+}
+
+// ─── Account deletion (#1634) ─────────────────────────────────────────────────
+
+const DELETION_REASONS = [
+  "I no longer want to use the service",
+  "I have a duplicate account",
+  "Privacy concerns",
+  "Too many emails / notifications",
+  "Other",
+] as const;
+
+export type DeletionReason = (typeof DELETION_REASONS)[number];
+export { DELETION_REASONS };
+
+export interface DeleteAccountState {
+  /** 1 = reason, 2 = data export, 3 = password confirm */
+  step: 1 | 2 | 3;
+  reason: DeletionReason | "";
+  isExporting: boolean;
+  exportError: string | null;
+  password: string;
+  isDeleting: boolean;
+  deleteError: string | null;
+}
+
+const INITIAL_DELETE_STATE: DeleteAccountState = {
+  step: 1,
+  reason: "",
+  isExporting: false,
+  exportError: null,
+  password: "",
+  isDeleting: false,
+  deleteError: null,
+};
+
+export function useDeleteAccount() {
+  const [state, setState] = useState<DeleteAccountState>(INITIAL_DELETE_STATE);
+
+  const setStep = (step: 1 | 2 | 3) =>
+    setState((s) => ({ ...s, step, deleteError: null }));
+
+  const setReason = (reason: DeletionReason | "") =>
+    setState((s) => ({ ...s, reason }));
+
+  const setPassword = (password: string) =>
+    setState((s) => ({ ...s, password, deleteError: null }));
+
+  const reset = () => setState(INITIAL_DELETE_STATE);
+
+  /** Downloads the user's full data archive then advances to step 3. */
+  const downloadDataExport = useCallback(async () => {
+    setState((s) => ({ ...s, isExporting: true, exportError: null }));
+    try {
+      const blob = await api.requestDataExport();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const stamp = new Date().toISOString().split("T")[0];
+      // Prefer the filename the server advertises; fall back to a sensible default.
+      a.download = `arenax-data-export-${stamp}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        exportError:
+          err instanceof Error ? err.message : "Export failed. Please try again.",
+      }));
+    } finally {
+      setState((s) => ({ ...s, isExporting: false }));
+    }
+  }, []);
+
+  /**
+   * Submits the final deletion request.
+   * On success: wipes every localStorage key then redirects to /.
+   * On wrong-password: sets deleteError without resetting the modal.
+   */
+  const confirmDelete = useCallback(async () => {
+    if (!state.password) {
+      setState((s) => ({ ...s, deleteError: "Please enter your password." }));
+      return;
+    }
+
+    setState((s) => ({ ...s, isDeleting: true, deleteError: null }));
+    try {
+      await api.deleteAccount({
+        password: state.password,
+        reason: state.reason || undefined,
+      });
+
+      // Clear all local data before leaving.
+      try {
+        localStorage.clear();
+      } catch {
+        // localStorage might be unavailable in some environments.
+      }
+
+      window.location.assign("/");
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      // Surface the error without resetting the modal so the user can retry.
+      setState((s) => ({ ...s, deleteError: message, isDeleting: false }));
+    }
+  }, [state.password, state.reason]);
+
+  return {
+    ...state,
+    setStep,
+    setReason,
+    setPassword,
+    reset,
+    downloadDataExport,
+    confirmDelete,
+  };
+}
+
+// ─── Linked platform accounts (#1710) ─────────────────────────────────────────
+
+export const LINKED_ACCOUNTS_STORAGE_KEY = "arenax_linked_accounts";
+const LINK_STATE_KEY = "arenax_link_oauth_state";
+
+export const LINKABLE_PLATFORMS: { id: LinkedPlatform; name: string }[] = [
+  { id: "xbox", name: "Xbox Live" },
+  { id: "psn", name: "PlayStation Network" },
+  { id: "steam", name: "Steam" },
+];
+
+function readCachedLinkedAccounts(): LinkedAccount[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(LINKED_ACCOUNTS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as LinkedAccount[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedLinkedAccounts(accounts: LinkedAccount[]) {
+  try {
+    localStorage.setItem(LINKED_ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
+  } catch {
+    // storage unavailable
+  }
+}
+
+async function linkedAccountsRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${API_BASE}/users/me/linked-accounts${path}`, {
+    ...init,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...(init.headers as Record<string, string>) },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error((body as { message?: string }).message ?? `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  const body = await res.json();
+  return ((body as { data?: T }).data ?? body) as T;
+}
+
+/**
+ * Builds the platform's OAuth / OpenID authorization URL. The callback lands
+ * back on the current settings page with `?link_platform=<id>` so the hook can
+ * hand the code (or Steam OpenID assertion) to the server to complete linking.
+ */
+export function buildPlatformAuthUrl(platform: LinkedPlatform, state: string): string {
+  const origin = window.location.origin;
+  const returnTo = `${origin}${window.location.pathname}?link_platform=${platform}`;
+
+  switch (platform) {
+    case "xbox": {
+      const params = new URLSearchParams({
+        client_id: process.env.NEXT_PUBLIC_XBOX_CLIENT_ID ?? "",
+        response_type: "code",
+        scope: "XboxLive.signin offline_access",
+        redirect_uri: returnTo,
+        state,
+      });
+      return `https://login.live.com/oauth20_authorize.srf?${params.toString()}`;
+    }
+    case "psn": {
+      const base =
+        process.env.NEXT_PUBLIC_PSN_AUTH_URL ?? "https://ca.account.sony.com/api/authz/v3/oauth/authorize";
+      const params = new URLSearchParams({
+        client_id: process.env.NEXT_PUBLIC_PSN_CLIENT_ID ?? "",
+        response_type: "code",
+        scope: "psn:s2s openid id",
+        redirect_uri: returnTo,
+        state,
+      });
+      return `${base}?${params.toString()}`;
+    }
+    case "steam": {
+      const returnWithState = `${returnTo}&state=${encodeURIComponent(state)}`;
+      const params = new URLSearchParams({
+        "openid.ns": "http://specs.openid.net/auth/2.0",
+        "openid.mode": "checkid_setup",
+        "openid.return_to": returnWithState,
+        "openid.realm": origin,
+        "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
+        "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
+      });
+      return `https://steamcommunity.com/openid/login?${params.toString()}`;
+    }
+  }
+}
+
+export function useLinkedAccounts() {
+  const [linkedAccounts, setLinkedAccounts] = useState<LinkedAccount[]>(() => readCachedLinkedAccounts());
+  const [isLoading, setIsLoading] = useState(false);
+  const [pendingPlatform, setPendingPlatform] = useState<LinkedPlatform | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const commit = useCallback((accounts: LinkedAccount[]) => {
+    setLinkedAccounts(accounts);
+    writeCachedLinkedAccounts(accounts);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      commit(await linkedAccountsRequest<LinkedAccount[]>(""));
+      setError(null);
+    } catch {
+      // Keep the cached list when the API is unavailable.
+    } finally {
+      setIsLoading(false);
+    }
+  }, [commit]);
+
+  /** Starts the platform OAuth flow (full-page redirect). */
+  const linkAccount = useCallback((platform: LinkedPlatform) => {
+    const state =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2);
+    sessionStorage.setItem(LINK_STATE_KEY, JSON.stringify({ platform, state }));
+    setPendingPlatform(platform);
+    window.location.assign(buildPlatformAuthUrl(platform, state));
+  }, []);
+
+  const unlinkAccount = useCallback(
+    async (platform: LinkedPlatform) => {
+      setPendingPlatform(platform);
+      try {
+        await linkedAccountsRequest<void>(`/${platform}`, { method: "DELETE" });
+        commit(linkedAccounts.filter((a) => a.platform !== platform));
+        setError(null);
+        toast.success("Account unlinked");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to unlink account");
+      } finally {
+        setPendingPlatform(null);
+      }
+    },
+    [commit, linkedAccounts],
+  );
+
+  // Complete an OAuth/OpenID callback when returning to the settings page.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const platform = params.get("link_platform") as LinkedPlatform | null;
+
+    if (!platform) {
+      void refresh();
+      return;
+    }
+
+    const stored = sessionStorage.getItem(LINK_STATE_KEY);
+    sessionStorage.removeItem(LINK_STATE_KEY);
+    window.history.replaceState({}, document.title, window.location.pathname);
+
+    let expected: { platform: string; state: string } | null = null;
+    try {
+      expected = stored ? JSON.parse(stored) : null;
+    } catch {
+      expected = null;
+    }
+    if (!expected || expected.platform !== platform || params.get("state") !== expected.state) {
+      setError("Account linking failed: invalid or expired state. Please try again.");
+      return;
+    }
+    if (params.get("error")) {
+      setError(params.get("error_description") ?? "Account linking was cancelled.");
+      return;
+    }
+
+    const payload: Record<string, string> = { redirectUri: `${window.location.origin}${window.location.pathname}?link_platform=${platform}` };
+    params.forEach((value, key) => {
+      if (key === "code" || key.startsWith("openid.")) payload[key] = value;
+    });
+
+    setPendingPlatform(platform);
+    linkedAccountsRequest<LinkedAccount>(`/${platform}`, { method: "POST", body: JSON.stringify(payload) })
+      .then((account) => {
+        const next = [...readCachedLinkedAccounts().filter((a) => a.platform !== platform), account];
+        commit(next);
+        setError(null);
+        toast.success(`Linked ${account.username}`);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : "Failed to link account"))
+      .finally(() => setPendingPlatform(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return {
+    linkedAccounts,
+    isVerified: linkedAccounts.length > 0,
+    isLoading,
+    pendingPlatform,
+    error,
+    linkAccount,
+    unlinkAccount,
+    refresh,
   };
 }

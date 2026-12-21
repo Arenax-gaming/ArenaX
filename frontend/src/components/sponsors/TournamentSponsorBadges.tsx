@@ -1,9 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import Image from "next/image";
 import { ChevronLeft, ChevronRight, Sparkles, ExternalLink } from "lucide-react";
 import type { Tournament, TournamentSponsor } from "@/types/tournament";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 
 export function getActiveSponsors(tournament?: Tournament | null): TournamentSponsor[] {
   if (!tournament) return [];
@@ -59,9 +59,11 @@ export function TournamentSponsorBadge({
       data-testid="tournament-sponsor-badge"
     >
       {logo ? (
-        <img
+        <OptimisedImage
           src={logo}
           alt={sponsor.name}
+          width={size === "sm" ? 14 : 16}
+          height={size === "sm" ? 14 : 16}
           className={`${size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4"} rounded object-contain`}
           onError={(e) => {
             // fallback if logo fails to load
@@ -169,9 +171,11 @@ export function TournamentSponsorRow({
                   className="relative h-10 w-10 shrink-0 rounded-lg overflow-hidden flex items-center justify-center p-1 bg-background/80 border"
                   style={{ borderColor: `${color}30` }}
                 >
-                  <img
+                  <OptimisedImage
                     src={logo}
                     alt={sponsor.name}
+                    width={40}
+                    height={40}
                     className="h-full w-full object-contain"
                   />
                 </div>

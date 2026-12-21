@@ -143,6 +143,58 @@ const createAccessToken = (user: {
         }
     );
 
+export const IMPERSONATION_TOKEN_TTL_SECONDS = 15 * 60;
+
+/**
+ * Issues a short-lived (15 min) access token that lets a SUPER_ADMIN act as
+ * `targetUserId`. The token carries an `impersonated_by` claim for audit and
+ * is never paired with a refresh token. Admin accounts cannot be impersonated.
+ */
+export const createImpersonationToken = async (
+    adminId: string,
+    targetUserId: string
+): Promise<{ accessToken: string; expiresAt: string; user: { id: string; username: string; role: string } }> => {
+    const prisma = getDatabaseClient();
+    const target = await prisma.user.findUnique({
+        where: { id: targetUserId },
+        select: { id: true, email: true, username: true, role: true, isVerified: true }
+    });
+
+    if (!target) {
+        throw new HttpError(404, 'User not found');
+    }
+    if (target.id === adminId) {
+        throw new HttpError(400, 'Cannot impersonate yourself');
+    }
+    if (['ADMIN', 'SUPER_ADMIN'].includes(String(target.role).toUpperCase())) {
+        throw new HttpError(403, 'Impersonating admin accounts is not allowed');
+    }
+
+    const accessToken = jwt.sign(
+        {
+            email: target.email,
+            username: target.username,
+            role: target.role,
+            isVerified: target.isVerified ?? false,
+            impersonated_by: adminId,
+            type: 'impersonation'
+        },
+        authConfig.signingKey,
+        {
+            algorithm: authConfig.jwtAlgorithm,
+            expiresIn: IMPERSONATION_TOKEN_TTL_SECONDS,
+            subject: target.id,
+            jwtid: crypto.randomUUID()
+        }
+    );
+
+    return {
+        accessToken,
+        expiresAt: new Date(Date.now() + IMPERSONATION_TOKEN_TTL_SECONDS * 1000).toISOString(),
+        user: { id: target.id, username: target.username, role: target.role }
+    };
+};
+
 export const createVerificationToken = (userId: string, email: string): string =>
     jwt.sign(
         {

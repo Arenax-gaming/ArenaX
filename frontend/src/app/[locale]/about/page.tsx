@@ -1,5 +1,5 @@
 import { Metadata } from "next";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { Card, CardContent } from "@/components/ui/Card";
 import { Shield, Zap, Globe, Users } from "lucide-react";
 
@@ -183,7 +183,7 @@ export default function AboutPage() {
           {team.map((member) => (
             <Card key={member.name} className="border-none bg-muted/50 overflow-hidden">
               <div className="aspect-square relative bg-gradient-to-br from-primary/20 to-primary/5">
-                <Image
+                <OptimisedImage
                   src={member.image}
                   alt={member.name}
                   fill

@@ -40,12 +40,20 @@ import {
   Clock,
   AlertTriangle,
   ExternalLink,
+  Check,
+  FastForward,
 } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { SpectatorChatOverlay } from "./SpectatorChatOverlay";
+import { NetworkQualityIndicator } from "./NetworkQualityIndicator";
 import { useSpectatorWebSocket } from "@/hooks/useSpectatorWebSocket";
+import { useCollaborationWebSocket } from "@/hooks/useCollaborationWebSocket";
+import {
+  CollaborationChannelType,
+  CollaborationEventType,
+} from "@/types/collaboration";
 import { formatDate } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import type {
@@ -68,6 +76,8 @@ export interface SpectatorModeProps {
   spectatorLimit?: number;
   /** Fires when the user exits spectator mode */
   onExit?: () => void;
+  /** Rolling WebSocket round-trip latency for the network indicator (#1702). */
+  latencyMs?: number | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -231,6 +241,7 @@ export function SpectatorMode({
   currentUserName,
   spectatorLimit,
   onExit,
+  latencyMs = null,
 }: SpectatorModeProps) {
   const isLive =
     match.status === "in_progress" || match.status === "disputed";
@@ -249,11 +260,56 @@ export function SpectatorMode({
 
   // ── WebSocket ────────────────────────────────────────────────────────────
 
-  const { isConnected, lastUpdate, chatMessages, spectatorCount, sendChatMessage, reconnect, connectionError } =
-    useSpectatorWebSocket({
-      matchId: match.id,
-      enabled: isLive,
-    });
+  const {
+    isConnected,
+    lastUpdate,
+    chatMessages,
+    spectatorCount,
+    sendChatMessage,
+    reconnect,
+    connectionError,
+    isAtLive,
+    syncToLive,
+  } = useSpectatorWebSocket({
+    matchId: match.id,
+    enabled: isLive,
+  });
+
+  // ── Co-spectator sync ────────────────────────────────────────────────────
+
+  const { events: coviewEvents, broadcastSyncLive } = useCollaborationWebSocket({
+    channelId: `spectate:${match.id}`,
+    channelType: CollaborationChannelType.TOURNAMENT_COVIEW,
+    enabled: isLive,
+  });
+
+  const [showSynced, setShowSynced] = useState(false);
+  const syncedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handledSyncCountRef = useRef(0);
+
+  const handleSyncToLive = () => {
+    syncToLive();
+    broadcastSyncLive(Date.now());
+    setShowSynced(true);
+    if (syncedTimerRef.current) clearTimeout(syncedTimerRef.current);
+    syncedTimerRef.current = setTimeout(() => setShowSynced(false), 2000);
+  };
+
+  // Follow sync:live intents broadcast by co-spectators
+  useEffect(() => {
+    const pending = coviewEvents.slice(handledSyncCountRef.current);
+    handledSyncCountRef.current = coviewEvents.length;
+    if (pending.some((e) => e.type === CollaborationEventType.SYNC_LIVE)) {
+      syncToLive();
+    }
+  }, [coviewEvents, syncToLive]);
+
+  useEffect(
+    () => () => {
+      if (syncedTimerRef.current) clearTimeout(syncedTimerRef.current);
+    },
+    [],
+  );
 
   // Apply live updates from WebSocket
   useEffect(() => {
@@ -327,6 +383,7 @@ export function SpectatorMode({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
+              {isLive && <NetworkQualityIndicator latencyMs={latencyMs} />}
               {/* Connection pill */}
               {isLive && (
                 <div
@@ -356,6 +413,29 @@ export function SpectatorMode({
                   <Users className="h-4 w-4" aria-hidden="true" />
                   {limitLabel ?? `${displayedSpectatorCount?.toLocaleString()} watching`}
                 </div>
+              )}
+
+              {/* Sync to live */}
+              {isLive && (
+                <button
+                  type="button"
+                  onClick={handleSyncToLive}
+                  disabled={isAtLive}
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-full bg-white/10 px-4 py-2 text-sm text-white/80 transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                >
+                  {showSynced ? (
+                    <>
+                      <Check className="h-4 w-4" aria-hidden="true" />
+                      Synced
+                    </>
+                  ) : (
+                    <>
+                      <FastForward className="h-4 w-4" aria-hidden="true" />
+                      Sync to Live
+                    </>
+                  )}
+                </button>
               )}
 
               {/* Replay button */}

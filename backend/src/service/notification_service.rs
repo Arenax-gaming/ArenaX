@@ -11,9 +11,12 @@
 //! query.
 
 use crate::api_error::ApiError;
+use crate::service::email_service::{EMAIL_RETRY_BACKOFF_SECS, MAX_EMAIL_RETRIES};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 // ─── Channels ───────────────────────────────────────────────────────────────
@@ -169,19 +172,70 @@ impl ChannelSender for EmailSender {
             "content": [{ "type": "text/plain", "value": notification.message }],
         });
 
-        let response = self
-            .http
-            .post("https://api.sendgrid.com/v3/mail/send")
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ChannelDeliveryError(e.to_string()))?;
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_EMAIL_RETRIES {
+            let result = self
+                .http
+                .post("https://api.sendgrid.com/v3/mail/send")
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await;
 
-        if !response.status().is_success() {
-            return Err(ChannelDeliveryError(format!("SendGrid returned {}", response.status())));
+            match result {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    last_error = format!("SendGrid returned {}", response.status());
+                }
+                Err(e) => {
+                    last_error = e.to_string();
+                }
+            }
+
+            warn!(
+                recipient = %to_email,
+                subject = %notification.title,
+                attempt = attempt,
+                error = %last_error,
+                "Notification email send attempt failed"
+            );
+
+            if attempt < MAX_EMAIL_RETRIES {
+                let backoff_secs = EMAIL_RETRY_BACKOFF_SECS
+                    .get((attempt - 1) as usize)
+                    .copied()
+                    .unwrap_or(4);
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            }
         }
-        Ok(())
+
+        // Dead-letter permanently failed email to `failed_emails` (#1686)
+        error!(
+            recipient = %to_email,
+            subject = %notification.title,
+            attempts = MAX_EMAIL_RETRIES,
+            error = %last_error,
+            "Notification email exhausted all retries; writing to failed_emails"
+        );
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO failed_emails
+                (user_id, category, recipient, subject, html_body, text_body, attempts, last_error, failed_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            "#,
+        )
+        .bind(notification.user_id)
+        .bind(&notification.typ)
+        .bind(&to_email)
+        .bind(&notification.title)
+        .bind(&notification.message)
+        .bind(&notification.message)
+        .bind(MAX_EMAIL_RETRIES as i32)
+        .bind(&last_error)
+        .execute(db)
+        .await;
+
+        Err(ChannelDeliveryError(last_error))
     }
 }
 
@@ -410,6 +464,81 @@ impl NotificationService {
     }
 }
 
+/// Most notification sends in flight at once during a fan-out (#1682), so a
+/// large tournament doesn't overwhelm the push provider.
+pub const FAN_OUT_CONCURRENCY: usize = 50;
+
+/// What a [`fan_out_notifications`] call did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanOutReport {
+    /// Distinct recipients a send was attempted for.
+    pub recipients: usize,
+    /// Sends that returned an error or panicked.
+    pub failed: usize,
+}
+
+/// Sends one notification per distinct recipient, running up to
+/// `max_concurrency` sends at once on a `JoinSet` (#1682). Duplicate ids are
+/// sent once. A failed send is logged and counted but never stops the rest.
+/// The total duration is logged when every send has finished.
+pub async fn fan_out_notifications<F, Fut, E>(
+    label: &'static str,
+    recipients: impl IntoIterator<Item = Uuid>,
+    max_concurrency: usize,
+    send: F,
+) -> FanOutReport
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<Uuid> = recipients.into_iter().filter(|id| seen.insert(*id)).collect();
+    let limit = max_concurrency.max(1);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failed = 0;
+
+    for user_id in unique.iter().copied() {
+        while tasks.len() >= limit {
+            if let Some(joined) = tasks.join_next().await {
+                failed += usize::from(fan_out_send_failed(label, joined));
+            }
+        }
+        let send_fut = send(user_id);
+        tasks.spawn(async move { (user_id, send_fut.await) });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        failed += usize::from(fan_out_send_failed(label, joined));
+    }
+
+    tracing::info!(
+        label,
+        recipients = unique.len(),
+        failed,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "notification fan-out complete"
+    );
+    FanOutReport { recipients: unique.len(), failed }
+}
+
+fn fan_out_send_failed<E: std::fmt::Display>(
+    label: &'static str,
+    joined: Result<(Uuid, Result<(), E>), tokio::task::JoinError>,
+) -> bool {
+    match joined {
+        Ok((_, Ok(()))) => false,
+        Ok((user_id, Err(error))) => {
+            tracing::warn!(label, %user_id, %error, "fan-out notification failed");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(label, %error, "fan-out notification task panicked");
+            true
+        }
+    }
+}
+
 /// Requires a live Postgres (`TEST_DATABASE_URL`, same convention as
 /// `service::idempotency_tests`); skips (rather than failing) when one isn't
 /// reachable, since this environment doesn't always have one.
@@ -595,5 +724,81 @@ mod fan_out_tests {
         sqlx::query("DELETE FROM notifications WHERE id = $1").bind(row.id).execute(&db).await.ok();
         sqlx::query("DELETE FROM user_notification_preferences WHERE user_id = $1").bind(user_id).execute(&db).await.ok();
         sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&db).await.ok();
+    }
+}
+
+#[cfg(test)]
+mod concurrent_fan_out_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn never_exceeds_the_concurrency_limit() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let ids: Vec<Uuid> = (0..200).map(|_| Uuid::new_v4()).collect();
+
+        let report = fan_out_notifications("test", ids, FAN_OUT_CONCURRENCY, |_| {
+            let (in_flight, peak) = (in_flight.clone(), peak.clone());
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+
+        assert_eq!(report, FanOutReport { recipients: 200, failed: 0 });
+        assert!(peak.load(Ordering::SeqCst) <= FAN_OUT_CONCURRENCY);
+        assert!(peak.load(Ordering::SeqCst) > 1, "sends must run concurrently");
+    }
+
+    #[tokio::test]
+    async fn failures_are_counted_without_stopping_the_rest() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let ids: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+        let bad = ids[3];
+
+        let report = fan_out_notifications("test", ids, 4, |user_id| {
+            let sent = sent.clone();
+            async move {
+                sent.fetch_add(1, Ordering::SeqCst);
+                if user_id == bad {
+                    Err("push provider down".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(report, FanOutReport { recipients: 10, failed: 1 });
+        assert_eq!(sent.load(Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test]
+    async fn each_player_is_notified_once() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let report = fan_out_notifications("test", vec![a, b, a, a, b], 50, |user_id| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(user_id);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+
+        assert_eq!(report.recipients, 2);
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort();
+        let mut expected = vec![a, b];
+        expected.sort();
+        assert_eq!(seen, expected);
     }
 }

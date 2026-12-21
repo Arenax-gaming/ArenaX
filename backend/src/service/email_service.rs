@@ -31,9 +31,45 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+/// Maximum number of delivery attempts before an email is moved to `failed_emails`.
+pub const MAX_EMAIL_RETRIES: u32 = 3;
+
+/// Exponential backoff delays (1s, 2s, 4s) between retry attempts.
+pub const EMAIL_RETRY_BACKOFF_SECS: [u64; 3] = [1, 2, 4];
+
+/// Prometheus gauge backing store for `email_queue_depth`.
+static EMAIL_QUEUE_DEPTH: AtomicI64 = AtomicI64::new(0);
+
+/// Returns the current number of emails waiting in the async delivery queue.
+pub fn email_queue_depth() -> i64 {
+    EMAIL_QUEUE_DEPTH.load(Ordering::Relaxed)
+}
+
+/// Renders the `email_queue_depth` gauge in Prometheus text exposition format.
+pub fn render_email_queue_prometheus_metric() -> String {
+    format!(
+        "# HELP email_queue_depth Number of emails currently queued for async delivery\n\
+         # TYPE email_queue_depth gauge\n\
+         email_queue_depth {}\n",
+        email_queue_depth()
+    )
+}
+
+/// Payload enqueued onto the in-process async email channel.
+#[derive(Debug, Clone)]
+pub struct QueuedEmail {
+    pub user_id: Uuid,
+    pub category: EmailCategory,
+    pub message: EmailMessage,
+    pub dedupe_key: Option<String>,
+}
 
 /// What an email is about. One variant per thing a player can opt out of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -223,17 +259,184 @@ pub struct EmailService {
     transport: Arc<dyn EmailTransport>,
     /// Base URL used to build unsubscribe links.
     app_base_url: String,
+    /// In-process async channel for non-blocking background email delivery (#1686).
+    queue_tx: mpsc::UnboundedSender<QueuedEmail>,
 }
 
 impl EmailService {
     pub fn new(db_pool: PgPool, transport: Arc<dyn EmailTransport>) -> Self {
         let app_base_url =
             std::env::var("APP_BASE_URL").unwrap_or_else(|_| "https://arenax.gg".to_string());
+        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedEmail>();
+
+        // Spawn background worker if a Tokio runtime is active
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let worker_pool = db_pool.clone();
+            let worker_transport = Arc::clone(&transport);
+            handle.spawn(async move {
+                Self::run_email_worker(worker_pool, worker_transport, queue_rx).await;
+            });
+        }
+
         Self {
             db_pool,
             transport,
             app_base_url,
+            queue_tx,
         }
+    }
+
+    /// Background worker that drains the in-process email queue, retries failed
+    /// deliveries up to 3 times with exponential backoff (1s, 2s, 4s), and
+    /// writes permanently failed emails to the `failed_emails` dead-letter table.
+    async fn run_email_worker(
+        db_pool: PgPool,
+        transport: Arc<dyn EmailTransport>,
+        mut rx: mpsc::UnboundedReceiver<QueuedEmail>,
+    ) {
+        while let Some(item) = rx.recv().await {
+            let mut last_error = String::new();
+            let mut delivered = false;
+
+            for attempt in 1..=MAX_EMAIL_RETRIES {
+                match transport.send(&item.message).await {
+                    Ok(()) => {
+                        delivered = true;
+                        let _ = Self::record_delivery(
+                            &db_pool,
+                            item.user_id,
+                            item.category,
+                            &item.message.to,
+                            &item.message.subject,
+                            item.dedupe_key.as_deref(),
+                            "sent",
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(err) => {
+                        last_error = err.clone();
+                        warn!(
+                            recipient = %item.message.to,
+                            subject = %item.message.subject,
+                            attempt = attempt,
+                            error = %err,
+                            "Email send attempt failed; scheduling retry"
+                        );
+
+                        if attempt < MAX_EMAIL_RETRIES {
+                            let backoff_secs = EMAIL_RETRY_BACKOFF_SECS
+                                .get((attempt - 1) as usize)
+                                .copied()
+                                .unwrap_or(4);
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        }
+                    }
+                }
+            }
+
+            if !delivered {
+                error!(
+                    recipient = %item.message.to,
+                    subject = %item.message.subject,
+                    attempts = MAX_EMAIL_RETRIES,
+                    error = %last_error,
+                    "Email delivery exhausted all retries; writing to failed_emails dead-letter table"
+                );
+
+                let _ = Self::record_delivery(
+                    &db_pool,
+                    item.user_id,
+                    item.category,
+                    &item.message.to,
+                    &item.message.subject,
+                    item.dedupe_key.as_deref(),
+                    "failed",
+                    Some(&last_error),
+                )
+                .await;
+
+                if let Err(dl_err) = Self::write_dead_letter(
+                    &db_pool,
+                    item.user_id,
+                    item.category,
+                    &item.message,
+                    MAX_EMAIL_RETRIES as i32,
+                    &last_error,
+                )
+                .await
+                {
+                    error!(
+                        recipient = %item.message.to,
+                        error = %dl_err,
+                        "Failed to insert email into failed_emails dead-letter table"
+                    );
+                }
+            }
+
+            EMAIL_QUEUE_DEPTH.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn write_dead_letter(
+        db_pool: &PgPool,
+        user_id: Uuid,
+        category: EmailCategory,
+        message: &EmailMessage,
+        attempts: i32,
+        last_error: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO failed_emails
+                (user_id, category, recipient, subject, html_body, text_body, attempts, last_error, failed_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            "#,
+        )
+        .bind(user_id)
+        .bind(category.as_str())
+        .bind(&message.to)
+        .bind(&message.subject)
+        .bind(&message.html_body)
+        .bind(&message.text_body)
+        .bind(attempts)
+        .bind(last_error)
+        .execute(db_pool)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_delivery(
+        db_pool: &PgPool,
+        user_id: Uuid,
+        category: EmailCategory,
+        recipient: &str,
+        subject: &str,
+        dedupe_key: Option<&str>,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), ApiError> {
+        sqlx::query(
+            r#"
+            INSERT INTO email_deliveries
+                (user_id, category, recipient, subject, dedupe_key, status, error, sent_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+            ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(category.as_str())
+        .bind(recipient)
+        .bind(subject)
+        .bind(dedupe_key)
+        .bind(status)
+        .bind(error)
+        .execute(db_pool)
+        .await
+        .map_err(ApiError::DatabaseError)?;
+        Ok(())
     }
 
     /// Builds a service using the configured provider, falling back to logging.
@@ -495,29 +698,28 @@ impl EmailService {
             text_body,
         };
 
-        match self.transport.send(&message).await {
-            Ok(()) => {
-                self.record(user_id, category, &recipient, subject, dedupe_key, "sent", None)
-                    .await?;
-                Ok(SendOutcome::Sent)
-            }
-            Err(e) => {
-                error!(user_id = %user_id, category = %category.as_str(), error = %e, "Email send failed");
-                self.record(
-                    user_id,
-                    category,
-                    &recipient,
-                    subject,
-                    dedupe_key,
-                    "failed",
-                    Some(&e),
-                )
-                .await?;
-                // A failed notification must not fail the action that triggered
-                // it — a match result stands whether or not the email landed.
-                Ok(SendOutcome::SkippedNoAddress)
-            }
+        // Enqueue onto the async background channel so email sends do not block
+        // the API response path (#1686).
+        let queued = QueuedEmail {
+            user_id,
+            category,
+            message,
+            dedupe_key: dedupe_key.map(|k| k.to_string()),
+        };
+
+        EMAIL_QUEUE_DEPTH.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.queue_tx.send(queued) {
+            EMAIL_QUEUE_DEPTH.fetch_sub(1, Ordering::Relaxed);
+            error!(
+                user_id = %user_id,
+                category = %category.as_str(),
+                error = %err,
+                "Failed to enqueue email onto background channel"
+            );
+            return Ok(SendOutcome::SkippedNoAddress);
         }
+
+        Ok(SendOutcome::Sent)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import Image from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { useAuth } from "@/hooks/useAuth";
 import { EloChart } from "@/components/profile/EloChart";
 import { MatchHistory } from "@/components/profile/MatchHistory";
@@ -26,7 +26,7 @@ export default function DashboardProfilePage() {
         <div className="relative group shrink-0">
           <div className="h-24 w-24 rounded-full border-4 border-primary/10 overflow-hidden bg-muted flex items-center justify-center">
             {user.avatar ? (
-              <Image src={user.avatar} alt={user.username} fill className="object-cover" unoptimized />
+              <OptimisedImage variant="avatar" src={user.avatar} alt={user.username} fill className="object-cover" unoptimized />
             ) : (
               <span className="text-3xl font-bold text-muted-foreground">{user.username.charAt(0)}</span>
             )}

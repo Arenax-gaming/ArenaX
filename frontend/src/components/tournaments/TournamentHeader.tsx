@@ -1,7 +1,6 @@
 "use client";
 
 import React from "react";
-import Image from "next/image";
 import { Tournament, TournamentStatus } from "@/types/tournament";
 import { getTournamentBannerUrl } from "@/lib/tournamentImageSizes";
 import { Card } from "@/components/ui/Card";
@@ -73,7 +72,7 @@ export function TournamentHeader({ tournament, bannerSizes }: TournamentHeaderPr
   return (
     <Card className="border-0 shadow-none p-0 overflow-hidden">
       <div className="relative h-44 w-full md:h-56 bg-muted">
-        <Image
+        <OptimisedImage
           src={getTournamentBannerUrl(tournament.id)}
           alt={`${tournament.name} banner`}
           fill

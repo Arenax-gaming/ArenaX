@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Request, Response, NextFunction } from 'express';
 import { BaseError, InternalServerError, isBaseError } from '../errors';
-import { logger } from '../services/logger.service';
+import { logger, captureSentryException } from '../services/logger.service';
 import { captureException } from '../services/telemetry.service';
 import { HttpError } from '../utils/http-error';
 import { getEnv } from '../config/env';
@@ -80,6 +80,15 @@ export const errorHandler = (
         method: req.method,
         statusCode: normalizedError.statusCode,
         errorCode: normalizedError.code
+    });
+
+    captureSentryException(err, {
+        statusCode: normalizedError.statusCode,
+        userId: req.user?.id,
+        correlationId: req.correlationId ?? requestId,
+        path: req.originalUrl,
+        method: req.method,
+        errorCode: normalizedError.code,
     });
 
     // Improve error messaging: expose more details for client debugging while protecting sensitive info

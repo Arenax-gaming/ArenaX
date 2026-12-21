@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { MatchWithPlayers, MatchDetail, MatchFilters, ReportScoreRequest } from '@/types/match'
@@ -126,4 +126,65 @@ export const useVoiceChatPermission = (): UseVoiceChatPermissionResult => {
   }, [])
 
   return { status, isSupported, requestPermission }
+}
+
+// ---------------------------------------------------------------------------
+// Queue search status (#1706)
+// ---------------------------------------------------------------------------
+
+/** Smoothly animates a number toward `target` (count up/down). */
+export const useAnimatedNumber = (target: number, durationMs = 600): number => {
+  const [value, setValue] = useState(target)
+  const fromRef = useRef(target)
+  const valueRef = useRef(target)
+
+  useEffect(() => {
+    fromRef.current = valueRef.current
+    if (fromRef.current === target) return undefined
+    const start = performance.now()
+    let frame = 0
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / durationMs)
+      const eased = 1 - Math.pow(1 - t, 3)
+      const next = fromRef.current + (target - fromRef.current) * eased
+      valueRef.current = next
+      setValue(next)
+      if (t < 1) frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [target, durationMs])
+
+  return value
+}
+
+/**
+ * Tracks how long the user has been searching and whether the wait has
+ * exceeded the ETA by 50% ("Still searching...").
+ */
+export const useQueueSearchStatus = (etaSeconds: number | null, active = true) => {
+  const startRef = useRef<number>(Date.now())
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+
+  useEffect(() => {
+    if (!active) return undefined
+    startRef.current = Date.now()
+    setElapsedSeconds(0)
+    const id = setInterval(
+      () => setElapsedSeconds(Math.floor((Date.now() - startRef.current) / 1000)),
+      1000,
+    )
+    return () => clearInterval(id)
+  }, [active])
+
+  const stillSearching =
+    etaSeconds !== null && etaSeconds > 0 && elapsedSeconds > etaSeconds * 1.5
+
+  return { elapsedSeconds, stillSearching }
+}
+
+export const formatQueueDuration = (seconds: number): string => {
+  const s = Math.max(0, Math.round(seconds))
+  const m = Math.floor(s / 60)
+  return m > 0 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${s}s`
 }

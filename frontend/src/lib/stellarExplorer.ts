@@ -12,9 +12,15 @@ export interface StellarTransactionRecord {
 const STROOPS_PER_UNIT = 10_000_000;
 
 export function stellarExplorerUrl(txHash: string): string {
-  const network =
-    process.env.NEXT_PUBLIC_STELLAR_NETWORK === "public" ? "public" : "testnet";
+  const raw = process.env.NEXT_PUBLIC_STELLAR_NETWORK?.toLowerCase();
+  const network = raw === "public" || raw === "mainnet" ? "public" : "testnet";
   return `https://stellar.expert/explorer/${network}/tx/${txHash}`;
+}
+
+/** Truncates a hash to `first8...last8` for display. */
+export function truncateTxHash(hash: string, chars = 8): string {
+  if (hash.length <= chars * 2 + 3) return hash;
+  return `${hash.slice(0, chars)}...${hash.slice(-chars)}`;
 }
 
 export function formatStroops(amount: number, asset = "XLM"): string {

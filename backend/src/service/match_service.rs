@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use redis::Client as RedisClient;
+use tracing::error;
 use uuid::Uuid;
 
 pub struct MatchService {
@@ -18,6 +19,10 @@ pub struct MatchService {
     pub event_bus: Option<crate::realtime::event_bus::EventBus>,
     /// Match state stream (Issue #1254). Absent when Redis is not configured.
     pub match_events: Option<crate::realtime::event_stream::EventStream>,
+    /// Optional leaderboard service used to recalculate rankings after match corrections.
+    pub leaderboard_service: Option<Arc<crate::service::leaderboard_service::LeaderboardService>>,
+    /// Deduplicates rapid corrections to the same match within a 10-second window.
+    recalc_dedup: Arc<crate::service::leaderboard_sync::RecalculationDeduplicator>,
 }
 
 impl MatchService {
@@ -28,7 +33,58 @@ impl MatchService {
             reputation_service: None,
             event_bus: None,
             match_events: None,
+            leaderboard_service: None,
+            recalc_dedup: Arc::new(
+                crate::service::leaderboard_sync::RecalculationDeduplicator::default(),
+            ),
         }
+    }
+
+    pub fn with_leaderboard_service(
+        mut self,
+        leaderboard_service: Arc<crate::service::leaderboard_service::LeaderboardService>,
+    ) -> Self {
+        self.leaderboard_service = Some(leaderboard_service);
+        self
+    }
+
+    /// Enqueues an asynchronous background task to recalculate leaderboard scores
+    /// for all players affected by a match result correction.
+    ///
+    /// Returns `true` if a task was enqueued, or `false` if a correction for the
+    /// same `match_id` was already enqueued within the 10-second deduplication window.
+    pub fn enqueue_leaderboard_recalculation(&self, match_id: Uuid) -> bool {
+        if !self.recalc_dedup.try_acquire(match_id) {
+            tracing::debug!(
+                %match_id,
+                "skipping duplicate leaderboard recalculation within deduplication window"
+            );
+            return false;
+        }
+
+        if let Some(leaderboard) = self.leaderboard_service.clone() {
+            tokio::spawn(async move {
+                match leaderboard.recalculate_from_match(match_id).await {
+                    Ok(summary) => {
+                        tracing::info!(
+                            %match_id,
+                            category = %summary.category,
+                            affected_players = summary.affected_players,
+                            "leaderboard recalculated after match correction"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %match_id,
+                            %error,
+                            "background leaderboard recalculation failed"
+                        );
+                    }
+                }
+            });
+        }
+
+        true
     }
 
     pub fn with_redis(mut self, redis_client: Arc<RedisClient>) -> Self {
@@ -167,7 +223,7 @@ impl MatchService {
         &self,
         match_id: Uuid,
         user_id: Uuid,
-        request: ReportScoreRequest,
+        mut request: ReportScoreRequest,
     ) -> Result<MatchScore, ApiError> {
         // Anti-spam: log and gate before any other validation.
         // enforce_report_rate_limit inserts an attempt record first, then checks
@@ -176,6 +232,11 @@ impl MatchService {
 
         // FSM + eligibility validation
         let match_record = self.get_match_by_id(match_id).await?;
+
+        // Normalise raw scores with the game type's rounding rule before validation.
+        self.apply_score_rounding(&match_record, user_id, &mut request)
+            .await?;
+
         self.validate_score_report(&match_record, user_id).await?;
 
         // Create score record — includes opponent_score for conflict detection
@@ -692,6 +753,54 @@ impl MatchService {
             .await
             .map_err(|e| ApiError::database_error(e))?
             .ok_or(ApiError::not_found("Match not found".to_string()))
+    }
+
+    /// Load the rounding rule for a game type from the `match_score_rounding`
+    /// feature flag. A missing/disabled flag or unconfigured game uses `round`.
+    async fn score_rounding_rule(
+        &self,
+        game_type: &str,
+    ) -> crate::validators::score_rounding::ScoreRoundingRule {
+        use crate::validators::score_rounding::{ScoreRoundingRule, SCORE_ROUNDING_FLAG_KEY};
+        let flags = crate::service::feature_flags::FeatureFlagService::new(self.db_pool.clone());
+        match flags.get_flag(SCORE_ROUNDING_FLAG_KEY).await {
+            Ok(flag) if flag.enabled => {
+                ScoreRoundingRule::from_flag_metadata(&flag.metadata, game_type)
+            }
+            _ => ScoreRoundingRule::default(),
+        }
+    }
+
+    /// Round `raw_score` / `raw_opponent_score` (if supplied) into the integer
+    /// score fields, logging original and rounded values for auditability.
+    async fn apply_score_rounding(
+        &self,
+        match_record: &Match,
+        user_id: Uuid,
+        request: &mut ReportScoreRequest,
+    ) -> Result<(), ApiError> {
+        use crate::validators::score_rounding::round_score;
+        let rule = self.score_rounding_rule(&match_record.game_mode).await;
+
+        if let Some(raw) = request.raw_score {
+            request.score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+        if let Some(raw) = request.raw_opponent_score {
+            request.opponent_score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+
+        tracing::info!(
+            match_id = %match_record.id,
+            player_id = %user_id,
+            game_type = %match_record.game_mode,
+            rounding_rule = rule.as_str(),
+            original_score = ?request.raw_score,
+            rounded_score = request.score,
+            original_opponent_score = ?request.raw_opponent_score,
+            rounded_opponent_score = request.opponent_score,
+            "match score rounding applied"
+        );
+        Ok(())
     }
 
     async fn validate_score_report(
@@ -2157,6 +2266,9 @@ impl MatchService {
             let match_record = self.get_match_by_id(dispute.match_id).await?;
             self.update_elo_ratings(&match_record, Some(new_winner))
                 .await?;
+
+            // Enqueue background leaderboard recalculation for all affected players.
+            self.enqueue_leaderboard_recalculation(dispute.match_id);
         }
 
         let match_record = self.get_match_by_id(dispute.match_id).await?;
@@ -2172,6 +2284,61 @@ impl MatchService {
 
         tracing::info!("Dispute {} resolved by admin {}", dispute_id, admin_id);
         Ok(dispute)
+    }
+
+    /// Admin correction of a completed match result.
+    ///
+    /// Updates the match's winner/scores and enqueues an asynchronous
+    /// leaderboard recalculation for all affected players (deduplicated within
+    /// a 10-second window).
+    pub async fn correct_match_result(
+        &self,
+        match_id: Uuid,
+        admin_id: Uuid,
+        new_winner_id: Option<Uuid>,
+        player1_score: Option<i32>,
+        player2_score: Option<i32>,
+    ) -> Result<Match, ApiError> {
+        let match_record = self.get_match_by_id(match_id).await?;
+
+        if let Some(winner) = new_winner_id {
+            if match_record.player1_id != winner && match_record.player2_id != Some(winner) {
+                return Err(ApiError::bad_request(
+                    "Winner is not a player in this match",
+                ));
+            }
+        }
+
+        let updated = sqlx::query_as::<_, Match>(
+            r#"
+            UPDATE matches
+            SET winner_id = $1,
+                player1_score = COALESCE($2, player1_score),
+                player2_score = COALESCE($3, player2_score),
+                updated_at = $4
+            WHERE id = $5
+            RETURNING *
+            "#,
+        )
+        .bind(new_winner_id)
+        .bind(player1_score)
+        .bind(player2_score)
+        .bind(Utc::now())
+        .bind(match_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        // Enqueue background leaderboard recalculation (deduplicated within 10s).
+        self.enqueue_leaderboard_recalculation(match_id);
+
+        tracing::info!(
+            %match_id,
+            %admin_id,
+            ?new_winner_id,
+            "Match result corrected by admin"
+        );
+        Ok(updated)
     }
 
     /// Reject a match dispute

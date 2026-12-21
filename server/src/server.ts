@@ -24,6 +24,10 @@ import { MaintenanceService } from './services/maintenance.service';
 import { setSocketIOServer } from './services/socket-io.service';
 import { getDatabaseClient, warmPool, startPoolHealthCheck, drainPool } from './services/database.service';
 import eventMonitoringService from './services/event-monitoring.service';
+import {
+  startDisputeAutoCloseScheduler,
+  stopDisputeAutoCloseScheduler,
+} from './jobs/tournament.job';
 
 const nodeEnv = process.env.NODE_ENV ?? 'development';
 const root = path.resolve(__dirname, '..');
@@ -107,6 +111,7 @@ const gracefulShutdown = (signal: string) => {
 
     stopMemoryMonitor();
     eventMonitoringService.stop();
+    stopDisputeAutoCloseScheduler();
     // Best-effort: flush in-flight spans before we exit.
     shutdownTracing().catch(() => {});
 
@@ -189,9 +194,13 @@ if (env.NODE_ENV !== 'test') {
             initGameSocket(io);
             MaintenanceService.getInstance().setSocketServer(io);
 
-            startHealthMonitor({ 
-                intervalMs: env.HEALTH_CHECK_INTERVAL_MS 
+            startHealthMonitor({
+                intervalMs: env.HEALTH_CHECK_INTERVAL_MS
             });
+
+            // Daily auto-close of stale open disputes (#1651). Safe to start
+            // here only: it touches the database, which is warm by now.
+            startDisputeAutoCloseScheduler();
         });
     }
 

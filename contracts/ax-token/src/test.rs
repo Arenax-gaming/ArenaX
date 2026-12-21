@@ -1381,7 +1381,9 @@ fn test_approve_transfer_from_flow_decrements_allowance() {
 
     client.approve(&user1, &user2, &500i128);
 
-    client.transfer_from(&user2, &user1, &user3, &300i128).unwrap();
+    client
+        .transfer_from(&user2, &user1, &user3, &300i128)
+        .unwrap();
     assert_eq!(client.balance(&user1), 700);
     assert_eq!(client.balance(&user3), 300);
     assert_eq!(client.allowance(&user1, &user2), 200);
@@ -1433,7 +1435,7 @@ fn test_mint_up_to_balance_cap_then_revert() {
 }
 
 #[test]
-#[should_panic(expected = "balance cap exceeded")]
+#[should_panic(expected = "Error(Contract, #10)")]
 fn test_transfer_exceeds_balance_cap_reverts() {
     let (env, admin, user1, user2) = create_test_env();
     let contract_id = initialize_contract(&env, &admin);
@@ -1548,4 +1550,21 @@ fn test_lowering_cap_does_not_force_reduce_existing_holder() {
     let err = client.transfer(&user2, &user1, &100i128).unwrap_err();
     assert_eq!(err, TokenError::BalanceCapExceeded);
     assert_eq!(client.balance(&user1), 1_000); // unchanged
+}
+
+#[test]
+fn test_initialize_with_wallet_cap_and_status() {
+    let (env, admin, user1, _user2) = create_test_env();
+    let contract_id = env.register(AxToken, ());
+    let client = AxTokenClient::new(&env, &contract_id);
+    env.mock_all_auths();
+    client.initialize_with_wallet_cap(&admin, &500i128);
+
+    assert_eq!(client.get_max_balance_per_wallet(), 500);
+    client.mint(&admin, &user1, &400i128);
+    assert_eq!(client.get_wallet_cap_status(&user1), (500, 400));
+
+    let err = client.try_mint(&admin, &user1, &101i128);
+    assert!(err.is_err());
+    assert_eq!(client.balance(&user1), 400);
 }

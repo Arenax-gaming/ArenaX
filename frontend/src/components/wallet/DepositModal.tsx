@@ -51,6 +51,10 @@ interface DepositModalProps {
   /** Optional initial reference if returning from provider redirect (#39) */
   initialReference?: string | null;
   initialProvider?: FiatProvider | null;
+  /** Pre-filled amount, e.g. a tournament entry shortfall (#1703). */
+  initialAmount?: number | null;
+  /** Pre-selected Stellar asset for the deposit. */
+  initialAsset?: WalletAssetCode | null;
 }
 
 const STELLAR_ASSETS: WalletAssetCode[] = ["XLM", "USDC", "ARENAX"];
@@ -79,6 +83,8 @@ export function DepositModal({
   onRecordDeposit,
   initialReference = null,
   initialProvider = null,
+  initialAmount = null,
+  initialAsset = null,
 }: DepositModalProps) {
   const [rail, setRail] = useState<DepositRail>("stellar");
   const [asset, setAsset] = useState<WalletAssetCode>("XLM");
@@ -111,13 +117,18 @@ export function DepositModal({
       } else {
         setDepositState("intent");
         setErrorMessage(null);
+        if (initialAmount && initialAmount > 0) {
+          setRail("stellar");
+          setAmount(String(initialAmount));
+        }
+        if (initialAsset) setAsset(initialAsset);
         idempotencyKeyRef.current = `dep-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
       }
     } else {
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       if (triggerRef.current) restoreFocus(triggerRef.current);
     }
-  }, [open, initialReference, initialProvider]);
+  }, [open, initialReference, initialProvider, initialAmount, initialAsset]);
 
   // Keyboard navigation & Focus Trap (#40)
   useEffect(() => {
