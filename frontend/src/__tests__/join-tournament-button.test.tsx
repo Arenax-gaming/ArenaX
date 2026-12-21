@@ -1,7 +1,9 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { JoinTournamentButton } from "@/components/tournaments/JoinTournamentButton";
 import { Tournament } from "@/types/tournament";
+import { api } from "@/lib/api";
 
 const mockPush = jest.fn();
 
@@ -10,18 +12,19 @@ jest.mock("next/navigation", () => ({
 }));
 
 const mockNotify = jest.fn();
+const mockAddToast = jest.fn();
+const mockJoinTournament = jest.fn();
 
 jest.mock("@/contexts/NotificationContext", () => ({
   useNotifications: () => ({
     notify: mockNotify,
+    addToast: mockAddToast,
   }),
 }));
 
-const mockJoinTournament = jest.fn();
-
 jest.mock("@/lib/api", () => ({
   api: {
-    joinTournament: mockJoinTournament,
+    joinTournament: (...args: unknown[]) => mockJoinTournament(...args),
   },
 }));
 
@@ -44,16 +47,28 @@ const baseTournament: Tournament = {
   updatedAt: new Date().toISOString(),
 };
 
-describe("JoinTournamentButton", () => {
+function renderButton(tournament: Tournament = baseTournament) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <JoinTournamentButton tournament={tournament} />
+    </QueryClientProvider>,
+  );
+}
+
+describe("JoinTournamentButton (#31)", () => {
   beforeEach(() => {
     mockPush.mockClear();
     mockNotify.mockClear();
+    mockAddToast.mockClear();
     mockJoinTournament.mockClear();
     localStorage.clear();
   });
 
   it("shows sign-in prompt when unauthenticated and opens modal", () => {
-    render(<JoinTournamentButton tournament={baseTournament} />);
+    renderButton();
 
     fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
 
@@ -61,35 +76,130 @@ describe("JoinTournamentButton", () => {
     expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
   });
 
-  it("calls api.joinTournament and persists joined state when authenticated", async () => {
+  it("shows entry fee and cancellation terms before confirmation", () => {
     localStorage.setItem("auth_token", "token-123");
-    mockJoinTournament.mockResolvedValue({});
-
-    render(<JoinTournamentButton tournament={baseTournament} />);
+    renderButton();
 
     fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
-    fireEvent.click(screen.getByRole("button", { name: /confirm join/i }));
 
-    await waitFor(() => expect(mockJoinTournament).toHaveBeenCalledWith(baseTournament.id));
-
-    expect(screen.getByText(/successfully joined/i)).toBeInTheDocument();
-    expect(localStorage.getItem(`tournament-joined-${baseTournament.id}`)).toBe("true");
-    expect(mockNotify).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Tournament Joined",
-    }));
+    expect(screen.getByText(/cancellation & refund terms/i)).toBeInTheDocument();
+    expect(screen.getByText(/tournament entry fee:/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/\$10\.00/i).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /confirm join/i })).toBeInTheDocument();
   });
 
-  it("displays an error message when the join API fails", async () => {
+  it("calls api.joinTournament with idempotency key and updates to registered upon authoritative response", async () => {
     localStorage.setItem("auth_token", "token-123");
-    mockJoinTournament.mockRejectedValue(new Error("Payment required"));
+    mockJoinTournament.mockResolvedValue({ message: "Registration successful" });
 
-    render(<JoinTournamentButton tournament={baseTournament} />);
+    renderButton();
 
     fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
     fireEvent.click(screen.getByRole("button", { name: /confirm join/i }));
 
+    await waitFor(() =>
+      expect(mockJoinTournament).toHaveBeenCalledWith(
+        baseTournament.id,
+        undefined,
+        expect.stringMatching(/^join-t1-/),
+      ),
+    );
+
+    await waitFor(() =>
+      expect(localStorage.getItem(`tournament-joined-${baseTournament.id}`)).toBe("true"),
+    );
+
+    expect(screen.getByText(/successfully joined/i, { selector: "h2" })).toBeInTheDocument();
+    expect(mockNotify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Tournament Joined",
+      }),
+    );
+  });
+
+  it("does not claim a reservation until authoritative response confirms it", async () => {
+    localStorage.setItem("auth_token", "token-123");
+    let resolveJoin: ((val: unknown) => void) | undefined;
+    mockJoinTournament.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveJoin = resolve;
+        }),
+    );
+
+    renderButton();
+
+    fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm join/i }));
+
+    // While pending, UI must NOT claim registered
+    expect(screen.queryByRole("button", { name: /registered ✓/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/reserving your seat with the server…/i)).toBeInTheDocument();
+    expect(localStorage.getItem(`tournament-joined-${baseTournament.id}`)).toBeNull();
+
+    // Now resolve authoritatively
     await waitFor(() => expect(mockJoinTournament).toHaveBeenCalled());
-    expect(screen.getByText(/unable to join tournament/i)).toBeInTheDocument();
-    expect(screen.getByText(/payment required/i)).toBeInTheDocument();
+    await act(async () => {
+      resolveJoin?.({ message: "Joined" });
+    });
+
+    await waitFor(() =>
+      expect(localStorage.getItem(`tournament-joined-${baseTournament.id}`)).toBe("true"),
+    );
+  });
+
+  it("reuses the same idempotency key when retrying after a failure", async () => {
+    localStorage.setItem("auth_token", "token-123");
+    mockJoinTournament
+      .mockRejectedValueOnce(new Error("Network timeout"))
+      .mockResolvedValueOnce({ message: "Joined" });
+
+    renderButton();
+
+    fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm join/i }));
+
+    await waitFor(() => expect(screen.getByText(/network timeout/i)).toBeInTheDocument());
+
+    const firstCallKey = mockJoinTournament.mock.calls[0][2];
+    expect(firstCallKey).toMatch(/^join-t1-/);
+
+    // Click Retry
+    const retryButton = screen.getByRole("button", { name: /retry/i });
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(mockJoinTournament).toHaveBeenCalledTimes(2));
+
+    const secondCallKey = mockJoinTournament.mock.calls[1][2];
+    expect(secondCallKey).toBe(firstCallKey);
+  });
+
+  it("handles insufficient funds error cleanly without claiming seat", async () => {
+    localStorage.setItem("auth_token", "token-123");
+    mockJoinTournament.mockRejectedValue(new Error("Insufficient balance in wallet"));
+
+    renderButton();
+
+    fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm join/i }));
+
+    await waitFor(() => expect(screen.getByText(/insufficient balance in wallet/i)).toBeInTheDocument());
+    expect(localStorage.getItem(`tournament-joined-${baseTournament.id}`)).toBeNull();
+  });
+
+  it("does not trigger duplicate API calls when confirm is clicked multiple times rapidly", async () => {
+    localStorage.setItem("auth_token", "token-123");
+    mockJoinTournament.mockImplementation(() => new Promise(() => {}));
+
+    renderButton();
+
+    fireEvent.click(screen.getByRole("button", { name: /join tournament/i }));
+
+    const confirmButton = screen.getByRole("button", { name: /confirm join/i });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+
+    await waitFor(() => expect(mockJoinTournament).toHaveBeenCalledTimes(1));
   });
 });

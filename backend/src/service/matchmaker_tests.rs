@@ -402,8 +402,94 @@ mod tests {
         let size_duration = start_time.elapsed();
         
         assert_eq!(queue_size, 1000);
-        assert!(size_duration.as_millis() < 100); // Should be very fast
+        assert!(size_duration.as_millis() < 100);
         println!("Retrieved queue size in {:?}", size_duration);
+    }
+
+    #[test]
+    fn test_calculate_wait_time_percentiles() {
+        use crate::service::matchmaker::calculate_percentiles;
+
+        let empty: Vec<f64> = vec![];
+        let res_empty = calculate_percentiles(empty);
+        assert_eq!(res_empty.p50, 0.0);
+        assert_eq!(res_empty.p95, 0.0);
+        assert_eq!(res_empty.p99, 0.0);
+
+        let samples = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0];
+        let res = calculate_percentiles(samples);
+        assert!(res.p50 >= 40.0 && res.p50 <= 60.0);
+        assert!(res.p95 >= 90.0);
+        assert!(res.p99 >= 90.0);
+    }
+
+    #[test]
+    fn test_find_best_match_excludes_blocked_pairs() {
+        use crate::service::matchmaker::find_best_match_for_player;
+
+        let now = Utc::now();
+        let player_a = Uuid::from_u128(100);
+        let player_b = Uuid::from_u128(101);
+        let player_c = Uuid::from_u128(102);
+
+        let entry_a = QueueEntry {
+            user_id: player_a,
+            game: "test".to_string(),
+            game_mode: "ranked".to_string(),
+            current_elo: 1200,
+            min_elo: 1100,
+            max_elo: 1300,
+            joined_at: now,
+            wait_time_multiplier: 1.0,
+        };
+
+        let entry_b = QueueEntry {
+            user_id: player_b,
+            game: "test".to_string(),
+            game_mode: "ranked".to_string(),
+            current_elo: 1210,
+            min_elo: 1110,
+            max_elo: 1310,
+            joined_at: now,
+            wait_time_multiplier: 1.0,
+        };
+
+        let entry_c = QueueEntry {
+            user_id: player_c,
+            game: "test".to_string(),
+            game_mode: "ranked".to_string(),
+            current_elo: 1220,
+            min_elo: 1120,
+            max_elo: 1320,
+            joined_at: now,
+            wait_time_multiplier: 1.0,
+        };
+
+        let candidates = vec![entry_b.clone(), entry_c.clone()];
+        let processed = std::collections::HashSet::new();
+
+        // Without any blocks, player A should match with B (closest ELO).
+        let no_blocks = std::collections::HashSet::new();
+        let candidate = find_best_match_for_player(&entry_a, &candidates, &processed, &no_blocks);
+        assert!(candidate.is_some(), "should match without blocks");
+        assert_eq!(candidate.unwrap().player2.user_id, player_b);
+
+        // With A blocking B, player A should match with C instead.
+        let mut blocked = std::collections::HashSet::new();
+        blocked.insert((player_a, player_b));
+        blocked.insert((player_b, player_a));
+        let candidate = find_best_match_for_player(&entry_a, &candidates, &processed, &blocked);
+        assert!(candidate.is_some(), "should match with C when B is blocked");
+        assert_eq!(
+            candidate.unwrap().player2.user_id, player_c,
+            "blocked player B should never be matched"
+        );
+
+        // If both B and C are blocked, no match should be found.
+        blocked.insert((player_a, player_c));
+        blocked.insert((player_c, player_a));
+        let candidate = find_best_match_for_player(&entry_a, &candidates, &processed, &blocked);
+        assert!(candidate.is_none(), "should not match when all candidates are blocked");
     }
 }
 
@@ -414,7 +500,6 @@ mod integration_tests {
     use actix_web::{test, web, App};
     use crate::http::matchmaking::*;
     use crate::auth::{JwtService, Claims};
-    use crate::middleware::auth_middleware::JwtMiddleware;
 
     async fn setup_test_app() -> impl actix_web::dev::Service<
         actix_web::dev::ServiceRequest,
@@ -437,6 +522,7 @@ mod integration_tests {
                         .route("/leave", web::post().to(leave_queue))
                         .route("/status/{game}/{game_mode}", web::get().to(get_queue_status))
                         .route("/stats", web::get().to(get_matchmaking_stats))
+                        .route("/metrics", web::get().to(get_matchmaking_metrics_dashboard))
                 )
         ).await
     }
@@ -493,5 +579,21 @@ mod integration_tests {
         let response: MatchmakingStatsResponse = test::read_body_json(resp).await;
         assert_eq!(response.total_players_in_queue, 0); // Should be empty initially
         assert!(response.games.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_matchmaking_metrics_dashboard_endpoint() {
+        let app = setup_test_app().await;
+
+        let req = test::TestRequest::get()
+            .uri("/api/matchmaking/metrics")
+            .to_request();
+
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.status().is_success());
+
+        let response: crate::models::matchmaker::MatchmakingMetricsDashboard = test::read_body_json(resp).await;
+        assert_eq!(response.total_queue_depth, 0);
+        assert_eq!(response.hourly_aggregates.len(), 24);
     }
 }

@@ -1,10 +1,12 @@
 use crate::api_error::ApiError;
 use crate::auth::Claims;
 use crate::db::DbPool;
+use crate::middleware::matchmaking_throttle::{check_join, refill, RedisJoinThrottle};
 use crate::models::matchmaker::*;
-use crate::service::matchmaker::{MatchmakerService, EloEngine, MatchmakingConfig};
+use crate::service::matchmaker::{MatchmakerService, EloEngine, MatchmakingConfig, QueueEntry};
+use crate::transaction::{execute_transaction, IsolationLevel, TransactionConfig};
 use actix_web::{web, HttpResponse, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -43,6 +45,23 @@ pub struct QueueStatusResponse {
     pub wait_time_so_far: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EloHistoryRangeQuery {
+    /// Inclusive lower bound (ISO-8601 / RFC 3339).
+    pub from: Option<DateTime<Utc>>,
+    /// Inclusive upper bound (ISO-8601 / RFC 3339).
+    pub to: Option<DateTime<Utc>>,
+    /// Maximum points returned (default 500, clamped to 1..=2000).
+    pub limit: Option<i64>,
+}
+
+/// One point on the ELO progression chart.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EloHistoryPoint {
+    pub date: DateTime<Utc>,
+    pub elo: i32,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MatchmakingStatsResponse {
     pub total_players_in_queue: usize,
@@ -76,9 +95,15 @@ pub async fn join_queue(
     claims: web::ReqData<Claims>,
     request: web::Json<JoinQueueRequest>,
 ) -> Result<HttpResponse> {
-    let user_id = claims.user_id;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
     let game = request.game.clone();
     let game_mode = request.game_mode.clone();
+
+    // One join per user per 30 seconds (#1522). Checked before any queue work
+    // so a flooding client costs one Redis round-trip.
+    let throttle = RedisJoinThrottle::new(matchmaker.redis_conn());
+    check_join(&throttle, user_id).await?;
 
     // Check if user is already in queue
     match matchmaker.is_user_in_queue(user_id, &game, &game_mode).await {
@@ -135,7 +160,8 @@ pub async fn leave_queue(
     claims: web::ReqData<Claims>,
     request: web::Json<LeaveQueueRequest>,
 ) -> Result<HttpResponse> {
-    let user_id = claims.user_id;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
     let game = request.game.clone();
     let game_mode = request.game_mode.clone();
 
@@ -159,6 +185,10 @@ pub async fn leave_queue(
         return Err(e.into());
     }
 
+    // A player-initiated cancel refills their join token immediately.
+    let mut conn = matchmaker.redis_conn();
+    refill(&mut conn, user_id).await;
+
     update_database_queue_status(&db_pool, user_id, &game, &game_mode).await?;
 
     Ok(HttpResponse::Ok().json(LeaveQueueResponse {
@@ -174,7 +204,8 @@ pub async fn get_queue_status(
     claims: web::ReqData<Claims>,
     path: web::Path<(String, String)>,
 ) -> Result<HttpResponse> {
-    let user_id = claims.user_id;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
     let (game, game_mode) = path.into_inner();
 
     let queue_entry = matchmaker.is_user_in_queue(user_id, &game, &game_mode).await?;
@@ -317,13 +348,22 @@ pub async fn get_matchmaking_stats(
     }))
 }
 
+/// Get matchmaking metrics dashboard
+pub async fn get_matchmaking_metrics_dashboard(
+    matchmaker: web::Data<MatchmakerService>,
+) -> Result<HttpResponse> {
+    let dashboard = matchmaker.get_metrics_dashboard().await?;
+    Ok(HttpResponse::Ok().json(dashboard))
+}
+
 /// Get user's ELO rating
 pub async fn get_elo(
     db_pool: web::Data<DbPool>,
     claims: web::ReqData<Claims>,
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
-    let user_id = claims.user_id;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
     let game = path.into_inner();
 
     let elo_record = sqlx::query_as!(
@@ -346,13 +386,57 @@ pub async fn get_elo(
     }
 }
 
-/// Get user's ELO history
+/// Get the caller's ELO progression for one game with optional date-range
+/// filtering (#1400). Returns points ordered oldest-first so charts can plot
+/// them directly. Registered at `GET /api/matchmaking/elo/{game}`.
+pub async fn get_elo_history_range(
+    db_pool: web::Data<DbPool>,
+    claims: web::ReqData<Claims>,
+    path: web::Path<String>,
+    query: web::Query<EloHistoryRangeQuery>,
+) -> Result<HttpResponse> {
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
+    let game = path.into_inner();
+    let limit = query.limit.unwrap_or(500).clamp(1, 2_000);
+
+    let rows: Vec<(DateTime<Utc>, i32)> = sqlx::query_as(
+        r#"
+        SELECT created_at, rating_after
+          FROM elo_history
+         WHERE user_id = $1
+           AND game = $2
+           AND ($3::timestamptz IS NULL OR created_at >= $3)
+           AND ($4::timestamptz IS NULL OR created_at <= $4)
+         ORDER BY created_at ASC
+         LIMIT $5
+        "#,
+    )
+    .bind(user_id)
+    .bind(&game)
+    .bind(query.from)
+    .bind(query.to)
+    .bind(limit)
+    .fetch_all(db_pool.as_ref())
+    .await
+    .map_err(|e| ApiError::database_error(e))?;
+
+    let points: Vec<EloHistoryPoint> = rows
+        .into_iter()
+        .map(|(date, elo)| EloHistoryPoint { date, elo })
+        .collect();
+
+    Ok(HttpResponse::Ok().json(points))
+}
+
+/// Get a page of raw ELO history records (most recent first).
 pub async fn get_elo_history(
     db_pool: web::Data<DbPool>,
     claims: web::ReqData<Claims>,
     path: web::Path<(String, i32, i32)>,
 ) -> Result<HttpResponse> {
-    let user_id = claims.user_id;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::unauthorized("Invalid user ID in token"))?;
     let (game, page, limit) = path.into_inner();
     let offset = (page - 1) * limit;
 
@@ -393,23 +477,37 @@ async fn get_user_elo(db_pool: &DbPool, user_id: Uuid, game: &str) -> Result<Use
 }
 
 async fn create_default_elo(db_pool: &DbPool, user_id: Uuid, game: &str) -> Result<(), ApiError> {
-    sqlx::query!(
-        "INSERT INTO user_elo (user_id, game, current_rating, wins, losses, draws, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, game) DO NOTHING",
-        user_id,
-        game,
-        1200i32,
-        0i32,
-        0i32,
-        0i32,
-        Utc::now(),
-        Utc::now()
-    )
-    .execute(db_pool)
-    .await
-    .map_err(|e| ApiError::database_error(e))?;
+    let config = TransactionConfig {
+        isolation_level: IsolationLevel::ReadCommitted,
+        max_retries: 2,
+        ..Default::default()
+    };
 
-    Ok(())
+    let user_id_clone = user_id;
+    let game_clone = game.to_string();
+    let db_pool_clone = db_pool.clone();
+
+    execute_transaction(&db_pool_clone, &config, move |tx| {
+        Box::pin(async move {
+            sqlx::query!(
+                "INSERT INTO user_elo (user_id, game, current_rating, wins, losses, draws, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, game) DO NOTHING",
+                user_id_clone,
+                game_clone,
+                1200i32,
+                0i32,
+                0i32,
+                0i32,
+                Utc::now(),
+                Utc::now()
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+
+            Ok::<(), ApiError>(())
+        })
+    }).await
 }
 
 async fn add_to_database_queue(
@@ -419,31 +517,63 @@ async fn add_to_database_queue(
     game_mode: &str,
     current_elo: i32,
 ) -> Result<(), ApiError> {
-    sqlx::query!(
-        r#"
-        INSERT INTO matchmaking_queue (
-            id, user_id, game, game_mode, current_elo, min_elo, max_elo,
-            joined_at, expires_at, status
-        ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
-        )
-        "#,
-        Uuid::new_v4(),
-        user_id,
-        game,
-        game_mode,
-        current_elo,
-        current_elo - 100,
-        current_elo + 100,
-        Utc::now(),
-        Utc::now() + chrono::Duration::minutes(10),
-        QueueStatus::Waiting as _
-    )
-    .execute(db_pool)
-    .await
-    .map_err(|e| ApiError::database_error(e))?;
+    let config = TransactionConfig {
+        isolation_level: IsolationLevel::ReadCommitted,
+        max_retries: 2,
+        ..Default::default()
+    };
 
-    Ok(())
+    let user_id_clone = user_id;
+    let game_clone = game.to_string();
+    let game_mode_clone = game_mode.to_string();
+    let current_elo_clone = current_elo;
+    let db_pool_clone = db_pool.clone();
+
+    execute_transaction(&db_pool_clone, &config, move |tx| {
+        Box::pin(async move {
+            // Check if user is already in queue (prevent duplicates)
+            let existing = sqlx::query!(
+                "SELECT id FROM matchmaking_queue WHERE user_id = $1 AND game = $2 AND game_mode = $3 AND status = $4 FOR UPDATE",
+                user_id_clone,
+                game_clone,
+                game_mode_clone,
+                QueueStatus::Waiting as _
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+
+            if existing.is_some() {
+                return Ok::<(), ApiError>(());
+            }
+
+            sqlx::query!(
+                r#"
+                INSERT INTO matchmaking_queue (
+                    id, user_id, game, game_mode, current_elo, min_elo, max_elo,
+                    joined_at, expires_at, status
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+                )
+                "#,
+                Uuid::new_v4(),
+                user_id_clone,
+                game_clone,
+                game_mode_clone,
+                current_elo_clone,
+                current_elo_clone - 100,
+                current_elo_clone + 100,
+                Utc::now(),
+                Utc::now() + chrono::Duration::minutes(10),
+                QueueStatus::Waiting as _
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+
+            Ok(())
+        })
+    }).await
 }
 
 async fn update_database_queue_status(
@@ -452,19 +582,34 @@ async fn update_database_queue_status(
     game: &str,
     game_mode: &str,
 ) -> Result<(), ApiError> {
-    sqlx::query!(
-        "UPDATE matchmaking_queue SET status = $1 WHERE user_id = $2 AND game = $3 AND game_mode = $4 AND status = $5",
-        QueueStatus::Left as _,
-        user_id,
-        game,
-        game_mode,
-        QueueStatus::Waiting as _
-    )
-    .execute(db_pool)
-    .await
-    .map_err(|e| ApiError::database_error(e))?;
+    let config = TransactionConfig {
+        isolation_level: IsolationLevel::ReadCommitted,
+        max_retries: 2,
+        ..Default::default()
+    };
 
-    Ok(())
+    let user_id_clone = user_id;
+    let game_clone = game.to_string();
+    let game_mode_clone = game_mode.to_string();
+    let db_pool_clone = db_pool.clone();
+
+    execute_transaction(&db_pool_clone, &config, move |tx| {
+        Box::pin(async move {
+            sqlx::query!(
+                "UPDATE matchmaking_queue SET status = $1 WHERE user_id = $2 AND game = $3 AND game_mode = $4 AND status = $5",
+                QueueStatus::Left as _,
+                user_id_clone,
+                game_clone,
+                game_mode_clone,
+                QueueStatus::Waiting as _
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+
+            Ok::<(), ApiError>(())
+        })
+    }).await
 }
 
 async fn get_matches_created_last_hour(db_pool: &DbPool) -> Result<i64, ApiError> {

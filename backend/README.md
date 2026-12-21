@@ -171,18 +171,32 @@ REDIS_URL=redis://localhost:6379
 # Storage
 S3_ENDPOINT=http://localhost:9000
 S3_ACCESS_KEY=minio
-S3_SECRET_KEY=secret
+# Region the SigV4 signing key is derived for (MinIO ignores it; AWS rejects
+# requests signed for the wrong region). Defaults to us-east-1.
+S3_REGION=us-east-1
+
+# Gameplay telemetry (anti-cheat): days a recording is kept before the
+# retention sweep purges it. Clamped to the 30-90 day policy band; default 90.
+TELEMETRY_RETENTION_DAYS=90
+
+# ── Secrets ──────────────────────────────────────────────────────────────────
+# Every secret must be at least 32 characters long and must not be a known
+# placeholder (`supersecretkey`, `changeme`, ...). The backend refuses to start
+# otherwise. Generate real values with `openssl rand -base64 48`.
+S3_SECRET_KEY=dev-only-s3-secret-replace-me-0123456789
 
 # Payments
-PAYSTACK_SECRET=sk_test_xxx
-FLUTTERWAVE_SECRET=FLWSECK_TEST-xxx
+PAYSTACK_SECRET=dev-only-paystack-secret-replace-me-0123456789
+FLUTTERWAVE_SECRET=dev-only-flutterwave-secret-replace-me-0123456789
 
 # Authentication
-JWT_SECRET=supersecretkey
+JWT_SECRET=dev-only-jwt-secret-replace-me-0123456789abcdef
+# Optional: dedicated refresh-token secret (falls back to JWT_SECRET when unset)
+JWT_REFRESH_SECRET=
 
 # Stellar Configuration
 STELLAR_NETWORK_URL=https://horizon-testnet.stellar.org
-STELLAR_ADMIN_SECRET=SBXXX...
+STELLAR_ADMIN_SECRET=dev-only-stellar-admin-secret-replace-me
 SOROBAN_CONTRACT_PRIZE=CAXXX...
 SOROBAN_CONTRACT_REPUTATION=CBXXX...
 
@@ -275,10 +289,16 @@ Each service follows a consistent pattern:
 - **Screenshot Analysis**: Detect manipulated images
 - **Telemetry Analysis**: Identify abnormal gameplay patterns
 - **Automated Flagging**: Flag suspicious activity for review
+- **Telemetry Archive**: Recorded sessions are stored in S3/MinIO
+  (`telemetry/` prefix), linked to the match record and purged by a background
+  retention sweep once their window elapses (30-90 days)
 
 **Key Endpoints**:
 - `POST /matches/:id/analyze` - Submit telemetry for analysis
 - `GET /matches/:id/analysis` - Get anti-cheat results
+- `POST /api/telemetry` - Upload a recorded session; stores it and links it to the match
+- `GET /api/telemetry/:match_id` - Every recording linked to a match (admin)
+- `GET /api/telemetry/:match_id/players/:player_id` - One player's recording metadata
 
 ### 🏅 Leaderboard Service
 - **Real-time Rankings**: Live player leaderboards

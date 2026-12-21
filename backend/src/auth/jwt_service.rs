@@ -1,7 +1,8 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use redis::{aio::ConnectionManager, AsyncCommands};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -24,6 +25,12 @@ pub enum JwtError {
 
     #[error("Token blacklisted")]
     TokenBlacklisted,
+
+    /// The token was issued while the player was suspended. Distinct from
+    /// [`JwtError::TokenValidation`] so the HTTP layer can answer 403 with a
+    /// `PLAYER_SUSPENDED` code instead of a generic 401 (#1531).
+    #[error("Player is suspended")]
+    PlayerSuspended,
 
     #[error("Session not found")]
     SessionNotFound,
@@ -61,6 +68,18 @@ pub struct Claims {
     pub device_id: Option<String>,
     pub session_id: String,
     pub roles: Vec<String>,
+    /// Whether the player was suspended when this token was minted (#1531).
+    ///
+    /// Carrying the flag here lets authentication reject a suspended player
+    /// without a suspension lookup per request. It is a snapshot, not a live
+    /// answer: a suspension issued *after* login only takes effect once the
+    /// client calls `POST /api/auth/refresh`, and the same call is how a
+    /// reinstated player gets access back.
+    ///
+    /// `#[serde(default)]` keeps tokens minted before this claim existed valid
+    /// (they simply read as not suspended).
+    #[serde(default)]
+    pub suspended: bool,
 }
 
 /// Token type enumeration
@@ -92,6 +111,16 @@ pub struct JwtConfig {
 }
 
 impl Default for JwtConfig {
+    /// Build a config from the `JWT_SECRET` environment variable.
+    ///
+    /// This intentionally *fails loudly* instead of falling back to a
+    /// hardcoded secret (#1161). A deployment that forgets `JWT_SECRET` would
+    /// otherwise sign every token with a value that is public in the source
+    /// tree, letting anyone forge JWTs.
+    ///
+    /// Production startup should prefer `Config::from_env()`, which validates
+    /// the same secret (and reports it among the other configuration errors).
+    /// This `Default` exists for tests and tooling.
     fn default() -> Self {
         // Parse JWT_EXPIRES_IN env var (e.g. "15m", "1h", "7d") into a Duration.
         // Falls back to 15 minutes if the variable is absent or unparseable.
@@ -100,11 +129,55 @@ impl Default for JwtConfig {
             .and_then(|v| parse_duration_str(&v))
             .unwrap_or_else(|| Duration::minutes(15));
 
+        // Parse JWT_REFRESH_EXPIRES_IN env var; falls back to 7 days.
+        let refresh_token_expiry = std::env::var("JWT_REFRESH_EXPIRES_IN")
+            .ok()
+            .and_then(|v| parse_duration_str(&v))
+            .unwrap_or_else(|| Duration::days(7));
+
+        let secret_key = std::env::var("JWT_SECRET").unwrap_or_else(|_| {
+            panic!(
+                "JWT_SECRET environment variable is not set; refusing to start with an \
+                 insecure default secret"
+            )
+        });
+
+        // Same strength rules the startup path enforces (>= 32 chars, no
+        // known placeholder values).
+        crate::config::require_strong_secret("JWT_SECRET", &secret_key)
+            .unwrap_or_else(|e| panic!("invalid JWT_SECRET: {e}"));
+
         Self {
-            secret_key: std::env::var("JWT_SECRET")
-                .unwrap_or_else(|_| "default_secret_change_in_production".to_string()),
+            secret_key,
             access_token_expiry,
-            refresh_token_expiry: Duration::days(7),
+            refresh_token_expiry,
+            algorithm: Algorithm::HS256,
+            issuer: Some("ArenaX".to_string()),
+            audience: Some("ArenaX API".to_string()),
+        }
+    }
+}
+
+impl JwtConfig {
+    /// Build a `JwtConfig` from explicit duration strings.
+    ///
+    /// Called from `main.rs` after `Config::from_env()` so the values come
+    /// from the validated environment rather than being re-read inside this
+    /// module.
+    pub fn from_config(
+        secret_key: String,
+        jwt_expires_in: &str,
+        jwt_refresh_expires_in: &str,
+    ) -> Self {
+        let access_token_expiry = parse_duration_str(jwt_expires_in)
+            .unwrap_or_else(|| Duration::minutes(15));
+        let refresh_token_expiry = parse_duration_str(jwt_refresh_expires_in)
+            .unwrap_or_else(|| Duration::days(7));
+
+        Self {
+            secret_key,
+            access_token_expiry,
+            refresh_token_expiry,
             algorithm: Algorithm::HS256,
             issuer: Some("ArenaX".to_string()),
             audience: Some("ArenaX API".to_string()),
@@ -164,7 +237,31 @@ impl KeyRotation {
     }
 }
 
+/// Refresh token record stored in Redis under `refresh:{token_hash}`.
+///
+/// On every successful refresh the old record is deleted and a new one is
+/// written for the newly-issued refresh token, implementing single-use
+/// (rotated) refresh tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshTokenRecord {
+    pub user_id: Uuid,
+    pub device_id: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+/// Compute the SHA-256 hex digest of a token string.
+///
+/// Tokens are hashed before being stored as Redis keys so the raw token value
+/// is never persisted outside of memory.
+fn token_hash(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// Main JWT Service
+#[derive(Clone)]
 pub struct JwtService {
     config: JwtConfig,
     redis: ConnectionManager,
@@ -184,11 +281,15 @@ impl JwtService {
     }
 
     /// Generate access token
+    ///
+    /// `suspended` is embedded as a claim so authentication can reject the
+    /// player without a database round-trip (#1531).
     pub async fn generate_access_token(
         &self,
         user_id: Uuid,
         roles: Vec<String>,
         device_id: Option<String>,
+        suspended: bool,
     ) -> Result<String, JwtError> {
         let session_id = Uuid::new_v4().to_string();
 
@@ -201,6 +302,7 @@ impl JwtService {
             device_id: device_id.clone(),
             session_id: session_id.clone(),
             roles: roles.clone(),
+            suspended,
         };
 
         let key_rotation = self.key_rotation.read().await;
@@ -223,6 +325,7 @@ impl JwtService {
         user_id: Uuid,
         roles: Vec<String>,
         device_id: Option<String>,
+        suspended: bool,
     ) -> Result<String, JwtError> {
         let session_id = Uuid::new_v4().to_string();
 
@@ -235,6 +338,7 @@ impl JwtService {
             device_id: device_id.clone(),
             session_id: session_id.clone(),
             roles,
+            suspended,
         };
 
         let key_rotation = self.key_rotation.read().await;
@@ -242,6 +346,23 @@ impl JwtService {
 
         let token = encode(&Header::new(self.config.algorithm), &claims, &encoding_key)
             .map_err(|e| JwtError::TokenGeneration(e.to_string()))?;
+
+        // Store refresh token record in Redis so we can validate, rotate, and
+        // revoke it explicitly.
+        drop(key_rotation); // release read-lock before async Redis call
+        self.store_refresh_token(&token, user_id, device_id.clone(), None)
+            .await?;
+
+        // Track hash in user's refresh-token set (for revoke-all and sessions list)
+        let hash = token_hash(&token);
+        let user_refresh_set = format!("user_refresh_tokens:{}", user_id);
+        let mut conn = self.redis.clone();
+        conn.sadd::<_, _, ()>(&user_refresh_set, &hash).await?;
+        conn.expire::<_, ()>(
+            &user_refresh_set,
+            self.config.refresh_token_expiry.num_seconds() as i64,
+        )
+        .await?;
 
         info!(user_id = %user_id, session_id = %session_id, "Refresh token generated");
 
@@ -254,12 +375,13 @@ impl JwtService {
         user_id: Uuid,
         roles: Vec<String>,
         device_id: Option<String>,
+        suspended: bool,
     ) -> Result<TokenPair, JwtError> {
         let access_token = self
-            .generate_access_token(user_id, roles.clone(), device_id.clone())
+            .generate_access_token(user_id, roles.clone(), device_id.clone(), suspended)
             .await?;
         let refresh_token = self
-            .generate_refresh_token(user_id, roles, device_id)
+            .generate_refresh_token(user_id, roles, device_id, suspended)
             .await?;
 
         Ok(TokenPair {
@@ -298,6 +420,18 @@ impl JwtService {
             return Err(JwtError::SessionNotFound);
         }
 
+        // Reject access tokens minted while the player was suspended (#1531).
+        // This lives in validation rather than in each handler so every caller
+        // that checks a token — middleware, WebSocket handshake, per-handler
+        // guards — enforces it identically and without a suspension lookup.
+        //
+        // Refresh tokens are deliberately exempt: they are the only credential
+        // a suspended player still holds, and `POST /api/auth/refresh` is how
+        // they pick up a reinstatement.
+        if claims.token_type == TokenType::Access && claims.suspended {
+            return Err(JwtError::PlayerSuspended);
+        }
+
         // Update session activity
         self.update_session_activity(&claims.session_id).await?;
 
@@ -333,29 +467,67 @@ impl JwtService {
         Ok(token_data.claims)
     }
 
-    /// Refresh access token using refresh token
-    pub async fn refresh_token(&self, refresh_token: &str) -> Result<TokenPair, JwtError> {
+    /// Refresh access token using refresh token.
+    ///
+    /// Implements single-use (rotating) refresh tokens:
+    /// 1. Validate the presented token (JWT signature + Redis record presence)
+    /// 2. Delete the old refresh-token record from Redis — replaying the same
+    ///    token after this point will return 401 `TokenBlacklisted` (record gone)
+    /// 3. Issue a brand-new access + refresh token pair
+    ///
+    /// `suspended` is the player's *current* suspension status, resolved by the
+    /// caller from the database. Refreshing is therefore how a player who was
+    /// reinstated picks up access again (#1531).
+    pub async fn refresh_token(
+        &self,
+        refresh_token: &str,
+        suspended: bool,
+    ) -> Result<TokenPair, JwtError> {
+        // Step 1: Decode and validate the JWT (signature, expiry, blacklist, session)
         let claims = self.validate_token(refresh_token).await?;
 
-        // Verify it's a refresh token
         if claims.token_type != TokenType::Refresh {
             return Err(JwtError::InvalidToken);
         }
 
+        // Step 2: Verify the refresh-token record exists in Redis
+        let record = self.get_refresh_token_record(refresh_token).await?;
+
         let user_id =
             Uuid::parse_str(&claims.sub).map_err(|e| JwtError::TokenValidation(e.to_string()))?;
 
-        // Generate new token pair
+        // Step 3: Invalidate the old refresh token (delete its Redis record)
+        // From this moment any replay of the old token will fail with "record missing".
+        self.invalidate_refresh_token(refresh_token, user_id).await?;
+
+        // Also remove the old session entry tied to this refresh token
+        self.revoke_session(&claims.session_id).await?;
+
+        // Step 4: Issue a fresh token pair (new session, new refresh record)
         let token_pair = self
-            .generate_token_pair(user_id, claims.roles, claims.device_id)
+            .generate_token_pair(user_id, claims.roles, record.device_id, suspended)
             .await?;
 
-        // Increment analytics
         self.increment_analytics("refreshed").await?;
 
-        info!(user_id = %user_id, "Token refreshed successfully");
+        info!(user_id = %user_id, suspended, "Token refreshed — old refresh token invalidated");
 
         Ok(token_pair)
+    }
+
+    /// Subject (user id) of a refresh token, without rotating anything.
+    ///
+    /// `AuthService` needs the player behind the token *before* the replacement
+    /// pair is minted, so it can resolve their current suspension status from
+    /// the database and stamp it into the new claims (#1531).
+    pub async fn refresh_token_subject(&self, refresh_token: &str) -> Result<Uuid, JwtError> {
+        let claims = self.validate_token(refresh_token).await?;
+
+        if claims.token_type != TokenType::Refresh {
+            return Err(JwtError::InvalidToken);
+        }
+
+        Uuid::parse_str(&claims.sub).map_err(|e| JwtError::TokenValidation(e.to_string()))
     }
 
     /// Blacklist a token
@@ -513,24 +685,28 @@ impl JwtService {
         Ok(sessions)
     }
 
-    /// Revoke all sessions for a user
+    /// Revoke all sessions for a user (access-token sessions + refresh tokens)
     pub async fn revoke_user_sessions(&self, user_id: Uuid) -> Result<u32, JwtError> {
         let user_sessions_key = format!("user_sessions:{}", user_id);
         let mut conn = self.redis.clone();
 
         let session_ids: Vec<String> = conn.smembers(&user_sessions_key).await?;
-        let count = session_ids.len() as u32;
+        let session_count = session_ids.len() as u32;
 
         for session_id in session_ids {
             let session_key = format!("session:{}", session_id);
-            conn.del(&session_key).await?;
+            conn.del::<_, ()>(&session_key).await?;
         }
 
-        conn.del(&user_sessions_key).await?;
+        conn.del::<_, ()>(&user_sessions_key).await?;
 
-        info!(user_id = %user_id, count = count, "User sessions revoked");
+        // Also revoke all refresh tokens so replaying them fails immediately
+        let refresh_count = self.revoke_all_refresh_tokens(user_id).await?;
 
-        Ok(count)
+        let total = session_count.max(refresh_count);
+        info!(user_id = %user_id, session_count, refresh_count, "User sessions revoked");
+
+        Ok(total)
     }
 
     /// Revoke a specific session
@@ -542,6 +718,149 @@ impl JwtService {
         info!(session_id = %session_id, "Session revoked");
 
         Ok(())
+    }
+
+    // ── Refresh-token record helpers ─────────────────────────────────────────
+
+    /// Persist a `refresh:{hash}` record in Redis with the refresh-token TTL.
+    ///
+    /// `previous_last_used_at` carries forward the original creation timestamp
+    /// when rotating so callers can inspect when the original session began.
+    async fn store_refresh_token(
+        &self,
+        token: &str,
+        user_id: Uuid,
+        device_id: Option<String>,
+        previous_last_used_at: Option<i64>,
+    ) -> Result<(), JwtError> {
+        let hash = token_hash(token);
+        let key = format!("refresh:{}", hash);
+
+        let now = Utc::now().timestamp();
+        let record = RefreshTokenRecord {
+            user_id,
+            device_id,
+            created_at: now,
+            last_used_at: previous_last_used_at.unwrap_or(now),
+        };
+
+        let json = serde_json::to_string(&record)
+            .map_err(|e| JwtError::RedisError(e.to_string()))?;
+
+        let mut conn = self.redis.clone();
+        conn.set_ex::<_, _, ()>(
+            &key,
+            json,
+            self.config.refresh_token_expiry.num_seconds() as u64,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Retrieve the stored record for a refresh token.
+    ///
+    /// Returns [`JwtError::SessionNotFound`] when the record is missing —
+    /// this covers both expired tokens and already-used (rotated) tokens.
+    pub async fn get_refresh_token_record(
+        &self,
+        token: &str,
+    ) -> Result<RefreshTokenRecord, JwtError> {
+        let hash = token_hash(token);
+        let key = format!("refresh:{}", hash);
+
+        let mut conn = self.redis.clone();
+        let json: Option<String> = conn.get(&key).await?;
+
+        let json = json.ok_or(JwtError::SessionNotFound)?;
+        serde_json::from_str(&json).map_err(|e| JwtError::RedisError(e.to_string()))
+    }
+
+    /// Delete the refresh-token record and remove its hash from the user set.
+    ///
+    /// Called during token rotation so that replaying an old refresh token
+    /// fails immediately.
+    pub async fn invalidate_refresh_token(
+        &self,
+        token: &str,
+        user_id: Uuid,
+    ) -> Result<(), JwtError> {
+        let hash = token_hash(token);
+        let key = format!("refresh:{}", hash);
+        let user_refresh_set = format!("user_refresh_tokens:{}", user_id);
+
+        let mut conn = self.redis.clone();
+        conn.del::<_, ()>(&key).await?;
+        conn.srem::<_, _, ()>(&user_refresh_set, &hash).await?;
+
+        Ok(())
+    }
+
+    /// Revoke all refresh tokens for a user (used by `POST /revoke-sessions`
+    /// and password change).
+    ///
+    /// Iterates the `user_refresh_tokens:{user_id}` set, deletes each record,
+    /// then removes the set itself.
+    pub async fn revoke_all_refresh_tokens(&self, user_id: Uuid) -> Result<u32, JwtError> {
+        let user_refresh_set = format!("user_refresh_tokens:{}", user_id);
+        let mut conn = self.redis.clone();
+
+        let hashes: Vec<String> = conn.smembers(&user_refresh_set).await?;
+        let count = hashes.len() as u32;
+
+        for hash in &hashes {
+            let key = format!("refresh:{}", hash);
+            conn.del::<_, ()>(&key).await?;
+        }
+
+        conn.del::<_, ()>(&user_refresh_set).await?;
+
+        info!(user_id = %user_id, count = count, "All refresh tokens revoked");
+
+        Ok(count)
+    }
+
+    /// Return a list of active refresh-token records for the user.
+    ///
+    /// Used by `GET /api/auth/sessions` to show device info and last-used
+    /// timestamps.
+    pub async fn get_active_refresh_tokens(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<RefreshTokenRecord>, JwtError> {
+        let user_refresh_set = format!("user_refresh_tokens:{}", user_id);
+        let mut conn = self.redis.clone();
+
+        let hashes: Vec<String> = conn.smembers(&user_refresh_set).await?;
+
+        let mut records = Vec::new();
+        let mut stale_hashes: Vec<String> = Vec::new();
+
+        for hash in hashes {
+            let key = format!("refresh:{}", hash);
+            match conn.get::<_, Option<String>>(&key).await? {
+                Some(json) => {
+                    if let Ok(record) = serde_json::from_str::<RefreshTokenRecord>(&json) {
+                        records.push(record);
+                    }
+                }
+                None => {
+                    // Record expired — clean up the stale set member
+                    stale_hashes.push(hash);
+                }
+            }
+        }
+
+        // Remove stale references without blocking the response
+        if !stale_hashes.is_empty() {
+            for hash in stale_hashes {
+                let _ = conn
+                    .srem::<_, _, ()>(&user_refresh_set, &hash)
+                    .await;
+            }
+        }
+
+        Ok(records)
     }
 
     /// Increment analytics counter
@@ -572,6 +891,74 @@ impl JwtService {
             total_blacklisted,
             active_sessions,
         })
+    }
+
+    // ── Config accessors (used by HTTP handlers for cookie max-age) ──────────
+
+    /// Access token TTL in seconds (for `Set-Cookie: max-age`).
+    pub fn access_token_expiry_secs(&self) -> i64 {
+        self.config.access_token_expiry.num_seconds()
+    }
+
+    /// Refresh token TTL in seconds (for `Set-Cookie: max-age`).
+    pub fn refresh_token_expiry_secs(&self) -> i64 {
+        self.config.refresh_token_expiry.num_seconds()
+    }
+
+    // ── Short-lived WebSocket token ───────────────────────────────────────────
+
+    /// Generate a 60-second access token used exclusively for the initial
+    /// WebSocket authentication handshake.
+    ///
+    /// The token is never stored in a cookie — it is returned in a JSON body
+    /// and used immediately. After 60 seconds it is worthless.
+    pub async fn generate_ws_token(
+        &self,
+        user_id: Uuid,
+        roles: Vec<String>,
+        suspended: bool,
+    ) -> Result<String, JwtError> {
+        let session_id = Uuid::new_v4().to_string();
+
+        let claims = Claims {
+            sub: user_id.to_string(),
+            exp: (Utc::now() + Duration::seconds(60)).timestamp(),
+            iat: Utc::now().timestamp(),
+            jti: Uuid::new_v4().to_string(),
+            token_type: TokenType::Access,
+            device_id: None,
+            session_id: session_id.clone(),
+            roles,
+            suspended,
+        };
+
+        let key_rotation = self.key_rotation.read().await;
+        let encoding_key = EncodingKey::from_secret(key_rotation.current_key.as_bytes());
+
+        let token = encode(&Header::new(self.config.algorithm), &claims, &encoding_key)
+            .map_err(|e| JwtError::TokenGeneration(e.to_string()))?;
+
+        drop(key_rotation);
+
+        // Store a very short-lived session so validate_token can verify it.
+        // We bypass store_session's access_token_expiry and use 65 s instead.
+        let session_data = SessionData {
+            user_id,
+            session_id: session_id.clone(),
+            device_id: None,
+            created_at: Utc::now().timestamp(),
+            last_activity: Utc::now().timestamp(),
+            ip_address: None,
+            user_agent: None,
+        };
+        let session_key = format!("session:{}", session_id);
+        let session_json = serde_json::to_string(&session_data)
+            .map_err(|e| JwtError::RedisError(e.to_string()))?;
+        let mut conn = self.redis.clone();
+        conn.set_ex::<_, _, ()>(&session_key, session_json, 65).await?;
+
+        info!(user_id = %user_id, "WS token generated (60s)");
+        Ok(token)
     }
 
     /// Cleanup expired sessions (garbage collection)
@@ -686,6 +1073,17 @@ mod tests {
 
     #[test]
     fn test_jwt_config_default() {
+        // `JwtConfig::default()` reads JWT_SECRET from the environment and no
+        // longer falls back to the old hardcoded value (#1161). The rejection
+        // paths (missing / weak / default secret) are exercised in
+        // `tests/secret_validation_test.rs`, which drives the real startup path
+        // via `Config::from_env` in a single sequential test so it does not
+        // race other tests over the process environment.
+        std::env::set_var(
+            "JWT_SECRET",
+            "test_jwt_secret_for_unit_tests_0123456789abcdef",
+        );
+
         let config = JwtConfig::default();
         assert_eq!(config.algorithm, Algorithm::HS256);
         assert_eq!(config.access_token_expiry.num_minutes(), 15);
@@ -753,6 +1151,7 @@ mod tests {
             device_id: None,
             session_id: Uuid::new_v4().to_string(),
             roles: vec!["user".to_string()],
+            suspended: false,
         };
 
         let encoding_key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
@@ -795,6 +1194,7 @@ mod tests {
             device_id: None,
             session_id: Uuid::new_v4().to_string(),
             roles: vec!["user".to_string()],
+            suspended: false,
         };
 
         let encoding_key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
@@ -828,6 +1228,7 @@ mod tests {
             device_id: Some("device-123".to_string()),
             session_id: Uuid::new_v4().to_string(),
             roles: vec!["user".to_string()],
+            suspended: false,
         };
 
         let json = serde_json::to_string(&claims).unwrap();
@@ -835,5 +1236,53 @@ mod tests {
 
         assert_eq!(deserialized.sub, claims.sub);
         assert_eq!(deserialized.token_type, claims.token_type);
+    }
+
+    // ── Suspension claim (#1531) ──────────────────────────────────────────────
+
+    #[test]
+    fn suspended_claim_round_trips() {
+        let mut claims = Claims {
+            sub: Uuid::new_v4().to_string(),
+            exp: Utc::now().timestamp(),
+            iat: Utc::now().timestamp(),
+            jti: Uuid::new_v4().to_string(),
+            token_type: TokenType::Access,
+            device_id: None,
+            session_id: Uuid::new_v4().to_string(),
+            roles: vec!["user".to_string()],
+            suspended: true,
+        };
+
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(
+            json.contains("\"suspended\":true"),
+            "the claim must be serialized as a boolean, got {json}"
+        );
+        assert!(serde_json::from_str::<Claims>(&json).unwrap().suspended);
+
+        claims.suspended = false;
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(!serde_json::from_str::<Claims>(&json).unwrap().suspended);
+    }
+
+    /// Tokens minted before the claim existed must stay valid, so a missing
+    /// `suspended` field reads as "not suspended" rather than failing to
+    /// deserialize.
+    #[test]
+    fn tokens_without_the_suspended_claim_read_as_active() {
+        let legacy = serde_json::json!({
+            "sub": Uuid::new_v4().to_string(),
+            "exp": Utc::now().timestamp() + 600,
+            "iat": Utc::now().timestamp(),
+            "jti": Uuid::new_v4().to_string(),
+            "token_type": "access",
+            "device_id": null,
+            "session_id": Uuid::new_v4().to_string(),
+            "roles": ["user"],
+        });
+
+        let claims: Claims = serde_json::from_value(legacy).expect("legacy token must decode");
+        assert!(!claims.suspended);
     }
 }

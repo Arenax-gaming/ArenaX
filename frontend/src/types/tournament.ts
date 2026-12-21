@@ -1,3 +1,16 @@
+export interface TournamentSponsor {
+  id?: string;
+  name: string;
+  logoUrl?: string;
+  logo_url?: string;
+  brandColor?: string;
+  color?: string;
+  websiteUrl?: string;
+  url?: string;
+  tier?: 'title' | 'presenting' | 'partner' | string;
+  isActive?: boolean;
+}
+
 // Tournament-related types
 export interface Tournament {
   id: string;
@@ -17,6 +30,20 @@ export interface Tournament {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+  sponsors?: TournamentSponsor[];
+  sponsor?: TournamentSponsor;
+  /**
+   * Team-size configuration for team-based tournaments (issue #1565).
+   * Absent (or `max` of 1) means the tournament is solo — the roster
+   * builder step is skipped entirely for those.
+   */
+  teamSize?: TournamentTeamSize;
+}
+
+/** Minimum/maximum players required on a registered team roster. */
+export interface TournamentTeamSize {
+  min: number;
+  max: number;
 }
 
 export type TournamentStatus =

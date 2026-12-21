@@ -39,4 +39,6 @@ export interface ToastNotification {
   position?: ToastPosition;
   action?: ToastAction;
   showProgress?: boolean;
+  /** Set only for achievement-unlock toasts; drives the rarity-scaled confetti burst. */
+  achievementRarity?: "common" | "rare" | "epic" | "legendary";
 }

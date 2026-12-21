@@ -1,6 +1,6 @@
 use crate::api_error::ApiError;
 use crate::db::DbPool;
-use crate::models::{Match, MatchType, MatchStatus, QueueStatus, UserElo};
+use crate::models::{Match, MatchResult, MatchType, MatchStatus, QueueStatus, UserElo};
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
@@ -129,6 +129,9 @@ impl MatchmakerService {
             self.find_matches_for_game_mode(&mut conn, &game, &game_mode).await?;
         }
 
+        // Broadcast real-time metrics update over WebSocket / Redis pubsub
+        let _ = self.broadcast_metrics_update().await;
+
         Ok(())
     }
 
@@ -149,32 +152,177 @@ impl MatchmakerService {
             return Ok(());
         }
 
-        // Sort by wait time (longest waiting first) so they get priority.
-        let mut sorted_entries = queue_entries;
-        sorted_entries.sort_by(|a, b| a.joined_at.cmp(&b.joined_at));
-
-        let mut matches_found = Vec::new();
-        let mut processed_players = std::collections::HashSet::new();
-
-        for (i, entry) in sorted_entries.iter().enumerate() {
-            if processed_players.contains(&entry.user_id) {
-                continue;
-            }
-
-            if let Some(candidate) =
-                find_best_match_for_player(entry, &sorted_entries[i..], &processed_players)
-            {
-                processed_players.insert(candidate.player1.user_id);
-                processed_players.insert(candidate.player2.user_id);
-                matches_found.push(candidate);
-            }
-        }
+        let matches_found = pair_queue_entries(queue_entries);
 
         for candidate in matches_found {
             self.create_match_from_candidate(&candidate).await?;
+            self.record_candidate_metrics(conn, &candidate).await?;
             self.remove_from_queue(conn, &candidate.player1.user_id, game, game_mode).await?;
             self.remove_from_queue(conn, &candidate.player2.user_id, game, game_mode).await?;
+            // A found match refills both players' join tokens so they can
+            // queue again immediately.
+            crate::middleware::matchmaking_throttle::refill(conn, candidate.player1.user_id).await;
+            crate::middleware::matchmaking_throttle::refill(conn, candidate.player2.user_id).await;
         }
+
+        Ok(())
+    }
+
+    /// Record match metrics (wait times, match quality, hourly counts)
+    pub async fn record_candidate_metrics(
+        &self,
+        conn: &mut RedisConn,
+        candidate: &MatchCandidate,
+    ) -> Result<(), ApiError> {
+        let now = Utc::now();
+        let wait1 = (now - candidate.player1.joined_at).num_milliseconds() as f64 / 1000.0;
+        let wait2 = (now - candidate.player2.joined_at).num_milliseconds() as f64 / 1000.0;
+        let game = &candidate.player1.game;
+
+        let wait_key_game = format!("matchmaker:metrics:wait_times:{}", game);
+        let wait_key_global = "matchmaker:metrics:wait_times:global".to_string();
+        let quality_key_game = format!("matchmaker:metrics:quality:{}", game);
+        let hour_bucket = now.timestamp() / 3600 * 3600;
+        let hourly_matches_key = format!("matchmaker:metrics:hourly:matches:{}", hour_bucket);
+
+        let mut pipe = redis::pipe();
+        pipe.cmd("RPUSH").arg(&wait_key_game).arg(wait1).arg(wait2).ignore()
+            .cmd("LTRIM").arg(&wait_key_game).arg(-1000i64).arg(-1i64).ignore()
+            .cmd("RPUSH").arg(&wait_key_global).arg(wait1).arg(wait2).ignore()
+            .cmd("LTRIM").arg(&wait_key_global).arg(-1000i64).arg(-1i64).ignore()
+            .cmd("RPUSH").arg(&quality_key_game).arg(candidate.match_quality).ignore()
+            .cmd("LTRIM").arg(&quality_key_game).arg(-1000i64).arg(-1i64).ignore()
+            .cmd("INCR").arg(&hourly_matches_key).ignore();
+
+        pipe.query_async::<()>(conn)
+            .await
+            .map_err(|e| ApiError::internal_error(&format!("Redis metrics pipe error: {}", e)))?;
+
+        Ok(())
+    }
+
+    /// Retrieve full matchmaking metrics dashboard
+    pub async fn get_metrics_dashboard(
+        &self,
+    ) -> Result<crate::models::matchmaker::MatchmakingMetricsDashboard, ApiError> {
+        let mut conn = self.redis.clone();
+        let active_modes = self.get_active_modes_from_redis(&mut conn).await?;
+
+        let mut games_set = std::collections::HashSet::new();
+        for (g, _) in &active_modes {
+            games_set.insert(g.clone());
+        }
+
+        let mut per_game_metrics = Vec::new();
+        let mut total_queue_depth = 0usize;
+        let mut alerts = Vec::new();
+
+        for game in games_set {
+            let pattern = format!("{}:{}:*", QUEUE_ENTRY_PREFIX, game);
+            let keys = scan_keys(&mut conn, &pattern).await?;
+            let queue_depth = keys.len();
+            total_queue_depth += queue_depth;
+
+            let wait_key_game = format!("matchmaker:metrics:wait_times:{}", game);
+            let wait_samples_str: Vec<String> = conn.lrange(&wait_key_game, 0, -1).await.unwrap_or_default();
+            let wait_samples: Vec<f64> = wait_samples_str.into_iter().filter_map(|s| s.parse().ok()).collect();
+            let wait_time_percentiles = calculate_percentiles(wait_samples);
+
+            let quality_key_game = format!("matchmaker:metrics:quality:{}", game);
+            let quality_samples_str: Vec<String> = conn.lrange(&quality_key_game, 0, -1).await.unwrap_or_default();
+            let quality_samples: Vec<f64> = quality_samples_str.into_iter().filter_map(|s| s.parse().ok()).collect();
+            let avg_match_quality = if quality_samples.is_empty() {
+                1.0
+            } else {
+                quality_samples.iter().sum::<f64>() / quality_samples.len() as f64
+            };
+
+            // Alert on queue depth > 1000
+            if queue_depth > 1000 {
+                let msg = format!("Queue depth for game '{}' exceeded threshold of 1000 (current: {})", game, queue_depth);
+                tracing::warn!("{}", msg);
+                alerts.push(crate::models::matchmaker::MatchmakingAlert {
+                    alert_type: "HIGH_QUEUE_DEPTH".to_string(),
+                    game: Some(game.clone()),
+                    game_mode: None,
+                    queue_depth,
+                    message: msg,
+                    timestamp: Utc::now(),
+                });
+            }
+
+            per_game_metrics.push(crate::models::matchmaker::PerGameMetrics {
+                game,
+                queue_depth,
+                avg_match_quality,
+                wait_time_percentiles,
+            });
+        }
+
+        let wait_key_global = "matchmaker:metrics:wait_times:global";
+        let global_samples_str: Vec<String> = conn.lrange(wait_key_global, 0, -1).await.unwrap_or_default();
+        let global_samples: Vec<f64> = global_samples_str.into_iter().filter_map(|s| s.parse().ok()).collect();
+        let global_wait_time_percentiles = calculate_percentiles(global_samples);
+
+        // Global alert check if total queue depth > 1000
+        if total_queue_depth > 1000 && alerts.is_empty() {
+            let msg = format!("Total queue depth exceeded threshold of 1000 (current: {})", total_queue_depth);
+            tracing::warn!("{}", msg);
+            alerts.push(crate::models::matchmaker::MatchmakingAlert {
+                alert_type: "HIGH_QUEUE_DEPTH".to_string(),
+                game: None,
+                game_mode: None,
+                queue_depth: total_queue_depth,
+                message: msg,
+                timestamp: Utc::now(),
+            });
+        }
+
+        let current_hour = Utc::now().timestamp() / 3600 * 3600;
+        let mut hourly_aggregates = Vec::new();
+        for i in (0..24).rev() {
+            let hour_ts = current_hour - (i * 3600);
+            let hourly_matches_key = format!("matchmaker:metrics:hourly:matches:{}", hour_ts);
+            let total_matches_created: i64 = conn.get(&hourly_matches_key).await.unwrap_or(0);
+
+            let avg_quality = if per_game_metrics.is_empty() {
+                1.0
+            } else {
+                per_game_metrics.iter().map(|m| m.avg_match_quality).sum::<f64>() / per_game_metrics.len() as f64
+            };
+
+            hourly_aggregates.push(crate::models::matchmaker::HourlyAggregate {
+                hour_timestamp: hour_ts,
+                total_matches_created,
+                avg_queue_depth: total_queue_depth as f64,
+                avg_match_quality: avg_quality,
+                wait_time_p50: global_wait_time_percentiles.p50,
+                wait_time_p95: global_wait_time_percentiles.p95,
+                wait_time_p99: global_wait_time_percentiles.p99,
+            });
+        }
+
+        Ok(crate::models::matchmaker::MatchmakingMetricsDashboard {
+            per_game_metrics,
+            global_wait_time_percentiles,
+            total_queue_depth,
+            hourly_aggregates,
+            alerts,
+        })
+    }
+
+    /// Broadcast real-time metrics update over Redis Pub/Sub
+    pub async fn broadcast_metrics_update(&self) -> Result<(), ApiError> {
+        let dashboard = self.get_metrics_dashboard().await?;
+        let mut conn = self.redis.clone();
+        let payload = serde_json::to_string(&crate::realtime::events::RealtimeEvent::MatchmakingMetricsUpdate {
+            dashboard: serde_json::to_value(&dashboard).unwrap_or_default(),
+            timestamp: Utc::now().to_rfc3339(),
+        }).map_err(|e| ApiError::internal_error(&format!("JSON serialize error: {}", e)))?;
+
+        conn.publish::<_, _, ()>(crate::realtime::events::channels::MATCHMAKING_METRICS_CHANNEL, payload)
+            .await
+            .map_err(|e| ApiError::internal_error(&format!("Redis PUBLISH error: {}", e)))?;
 
         Ok(())
     }
@@ -373,6 +521,19 @@ impl MatchmakerService {
         base + elo_penalty
     }
 
+    /// Estimate wait time for a given player in queue
+    pub async fn get_estimated_wait_time(
+        &self,
+        user_id: Uuid,
+        game: &str,
+        game_mode: &str,
+    ) -> Result<i32, ApiError> {
+        let entry = self.is_user_in_queue(user_id, game, game_mode).await?;
+        let elo = entry.map(|e| e.current_elo).unwrap_or(1200);
+        let queue_size = self.get_queue_size(game, game_mode).await?;
+        Ok(Self::estimate_wait_time_from_size(queue_size, elo))
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Database helpers
     // ─────────────────────────────────────────────────────────────────────────
@@ -421,6 +582,33 @@ impl MatchmakerService {
         Ok(match_record)
     }
 
+    /// Fetch all blocked pairs among the given user IDs from the database.
+    /// Returns a set of `(blocker_id, blocked_id)` tuples.
+    /// The matchmaker uses this to exclude pairs where either player has
+    /// blocked the other (#1407).
+    async fn get_blocked_pairs(
+        &self,
+        user_ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<(Uuid, Uuid)>, ApiError> {
+        if user_ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+
+        let pairs = sqlx::query_as::<_, (Uuid, Uuid)>(
+            r#"
+            SELECT blocker_id, blocked_id
+            FROM player_blocks
+            WHERE blocker_id = ANY($1) AND blocked_id = ANY($1)
+            "#
+        )
+        .bind(user_ids)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::DatabaseError(e))?;
+
+        Ok(pairs.into_iter().collect())
+    }
+
     fn calculate_initial_elo_range(&self, current_elo: i32) -> (i32, i32) {
         let range = self.config.elo_bucket_size;
         ((current_elo - range).max(0), current_elo + range)
@@ -431,12 +619,53 @@ impl MatchmakerService {
 // Pure (sync) helpers — no async needed
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Redis key holding a serialized [`QueueEntry`].
+pub fn queue_entry_key(game: &str, game_mode: &str, user_id: &Uuid) -> String {
+    format!("{}{}", queue_entry_prefix(game, game_mode), user_id)
+}
+
+/// Key prefix shared by every queue entry of a (game, game_mode) queue.
+pub fn queue_entry_prefix(game: &str, game_mode: &str) -> String {
+    format!("{}:{}:{}:", QUEUE_ENTRY_PREFIX, game, game_mode)
+}
+
+/// Pair queued players into match candidates.
+///
+/// Longest-waiting players are considered first; each player appears in at
+/// most one candidate. Shared by [`MatchmakerService`] and the store-agnostic
+/// matchmaking pipeline so both use identical pairing rules.
+pub fn pair_queue_entries(mut entries: Vec<QueueEntry>) -> Vec<MatchCandidate> {
+    entries.sort_by(|a, b| a.joined_at.cmp(&b.joined_at));
+
+    let mut matches_found = Vec::new();
+    let mut processed_players = std::collections::HashSet::new();
+
+    for (i, entry) in entries.iter().enumerate() {
+        if processed_players.contains(&entry.user_id) {
+            continue;
+        }
+
+        if let Some(candidate) = find_best_match_for_player(entry, &entries[i..], &processed_players)
+        {
+            processed_players.insert(candidate.player1.user_id);
+            processed_players.insert(candidate.player2.user_id);
+            matches_found.push(candidate);
+        }
+    }
+
+    matches_found
+}
+
 /// Find the best opponent for `player` from `candidates`.
 /// This is pure CPU work — no I/O — so it does not need to be async.
+///
+/// `blocked_pairs` contains `(blocker_id, blocked_id)` tuples — pairs where
+/// either player has blocked the other are never matched (#1407).
 fn find_best_match_for_player(
     player: &QueueEntry,
     candidates: &[QueueEntry],
     processed_players: &std::collections::HashSet<Uuid>,
+    blocked_pairs: &std::collections::HashSet<(Uuid, Uuid)>,
 ) -> Option<MatchCandidate> {
     let mut best_candidate: Option<MatchCandidate> = None;
     let mut best_score = -1.0_f64;
@@ -446,6 +675,13 @@ fn find_best_match_for_player(
     for candidate in candidates {
         if candidate.user_id == player.user_id
             || processed_players.contains(&candidate.user_id)
+        {
+            continue;
+        }
+
+        // Skip blocked pairs — either direction (#1407)
+        if blocked_pairs.contains(&(player.user_id, candidate.user_id))
+            || blocked_pairs.contains(&(candidate.user_id, player.user_id))
         {
             continue;
         }
@@ -496,6 +732,23 @@ fn calculate_match_quality(player1: &QueueEntry, player2: &QueueEntry, elo_gap: 
     let wait_bonus = ((wait1 + wait2) / 2.0 / 600.0).min(0.5);
 
     elo_score + wait_bonus
+}
+
+/// Calculate p50, p95, p99 wait time percentiles from samples
+pub fn calculate_percentiles(mut samples: Vec<f64>) -> crate::models::matchmaker::WaitTimePercentiles {
+    if samples.is_empty() {
+        return crate::models::matchmaker::WaitTimePercentiles { p50: 0.0, p95: 0.0, p99: 0.0 };
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let len = samples.len();
+    let p50_idx = ((len as f64 * 0.50).ceil() as usize).saturating_sub(1).min(len - 1);
+    let p95_idx = ((len as f64 * 0.95).ceil() as usize).saturating_sub(1).min(len - 1);
+    let p99_idx = ((len as f64 * 0.99).ceil() as usize).saturating_sub(1).min(len - 1);
+    crate::models::matchmaker::WaitTimePercentiles {
+        p50: samples[p50_idx],
+        p95: samples[p95_idx],
+        p99: samples[p99_idx],
+    }
 }
 
 /// Non-blocking SCAN over the Redis keyspace.  Returns all keys matching
@@ -605,17 +858,17 @@ impl EloEngine {
             .map_err(|e| ApiError::database_error(e))?;
         }
 
-        self.create_elo_history(
-            db_pool,
-            match_record.player1_id,
-            &match_record.game_mode,
-            match_record.player1_elo_before,
-            new_elo1,
-            match_id,
-        )
-        .await?;
+        let mut player2_id = None;
 
         if let Some(p2_id) = match_record.player2_id {
+            let result = if winner_id == Some(p2_id) {
+                MatchResult::Win
+            } else if winner_id == Some(match_record.player1_id) {
+                MatchResult::Loss
+            } else {
+                MatchResult::Draw
+            };
+
             self.create_elo_history(
                 db_pool,
                 p2_id,
@@ -623,13 +876,41 @@ impl EloEngine {
                 match_record.player2_elo_before.unwrap_or(1200),
                 new_elo2,
                 match_id,
+                Some(match_record.player1_id),
+                match_record.player1_elo_before,
+                result,
             )
             .await?;
+            player2_id = Some(p2_id);
         }
+
+        let player1_result = match winner_id {
+            Some(winner) if winner == match_record.player1_id => MatchResult::Win,
+            Some(winner) if Some(winner) == player2_id => MatchResult::Loss,
+            _ => MatchResult::Draw,
+        };
+
+        self.create_elo_history(
+            db_pool,
+            match_record.player1_id,
+            &match_record.game_mode,
+            match_record.player1_elo_before.unwrap_or(1200),
+            new_elo1,
+            match_id,
+            player2_id,
+            match_record.player2_elo_before,
+            player1_result,
+        )
+        .await?;
 
         Ok(())
     }
 
+    /// Writes one immutable ELO snapshot. The canonical `elo_history` columns
+    /// are `rating_before` / `rating_after` / `rating_change`; the opponent and
+    /// result columns make each row self-contained for progression charts and
+    /// head-to-head queries (#1400).
+    #[allow(clippy::too_many_arguments)]
     async fn create_elo_history(
         &self,
         db_pool: &DbPool,
@@ -638,18 +919,30 @@ impl EloEngine {
         old_elo: i32,
         new_elo: i32,
         match_id: Uuid,
+        opponent_id: Option<Uuid>,
+        opponent_rating: Option<i32>,
+        result: MatchResult,
     ) -> Result<(), ApiError> {
-        sqlx::query!(
-            "INSERT INTO elo_history (user_id, game, old_rating, new_rating, change_amount, match_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            user_id,
-            game,
-            old_elo,
-            new_elo,
-            new_elo - old_elo,
-            match_id,
-            Utc::now()
+        sqlx::query(
+            r#"INSERT INTO elo_history (
+                   id, user_id, game, match_id, rating_before, rating_after,
+                   rating_change, opponent_id, opponent_rating, result, created_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())"#,
         )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(game)
+        .bind(match_id)
+        .bind(old_elo)
+        .bind(new_elo)
+        .bind(new_elo - old_elo)
+        .bind(opponent_id)
+        .bind(opponent_rating)
+        .bind(match result {
+            MatchResult::Win => 0_i32,
+            MatchResult::Loss => 1_i32,
+            MatchResult::Draw => 2_i32,
+        })
         .execute(db_pool)
         .await
         .map_err(|e| ApiError::database_error(e))?;

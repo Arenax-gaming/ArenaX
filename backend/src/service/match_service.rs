@@ -5,16 +5,24 @@ use crate::models::*;
 use crate::service::reputation_service::ReputationService;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
+use redis::Client as RedisClient;
+use tracing::error;
 use uuid::Uuid;
 
 pub struct MatchService {
-    db_pool: DbPool,
-    redis_client: Option<Arc<RedisClient>>,
-    reputation_service: Option<Arc<ReputationService>>,
-    event_bus: Option<crate::realtime::event_bus::EventBus>,
+    pub db_pool: DbPool,
+    pub redis_client: Option<Arc<RedisClient>>,
+    pub reputation_service: Option<Arc<ReputationService>>,
+    pub event_bus: Option<crate::realtime::event_bus::EventBus>,
+    /// Match state stream (Issue #1254). Absent when Redis is not configured.
+    pub match_events: Option<crate::realtime::event_stream::EventStream>,
+    /// Optional leaderboard service used to recalculate rankings after match corrections.
+    pub leaderboard_service: Option<Arc<crate::service::leaderboard_service::LeaderboardService>>,
+    /// Deduplicates rapid corrections to the same match within a 10-second window.
+    recalc_dedup: Arc<crate::service::leaderboard_sync::RecalculationDeduplicator>,
 }
 
 impl MatchService {
@@ -24,12 +32,88 @@ impl MatchService {
             redis_client: None,
             reputation_service: None,
             event_bus: None,
+            match_events: None,
+            leaderboard_service: None,
+            recalc_dedup: Arc::new(
+                crate::service::leaderboard_sync::RecalculationDeduplicator::default(),
+            ),
         }
+    }
+
+    pub fn with_leaderboard_service(
+        mut self,
+        leaderboard_service: Arc<crate::service::leaderboard_service::LeaderboardService>,
+    ) -> Self {
+        self.leaderboard_service = Some(leaderboard_service);
+        self
+    }
+
+    /// Enqueues an asynchronous background task to recalculate leaderboard scores
+    /// for all players affected by a match result correction.
+    ///
+    /// Returns `true` if a task was enqueued, or `false` if a correction for the
+    /// same `match_id` was already enqueued within the 10-second deduplication window.
+    pub fn enqueue_leaderboard_recalculation(&self, match_id: Uuid) -> bool {
+        if !self.recalc_dedup.try_acquire(match_id) {
+            tracing::debug!(
+                %match_id,
+                "skipping duplicate leaderboard recalculation within deduplication window"
+            );
+            return false;
+        }
+
+        if let Some(leaderboard) = self.leaderboard_service.clone() {
+            tokio::spawn(async move {
+                match leaderboard.recalculate_from_match(match_id).await {
+                    Ok(summary) => {
+                        tracing::info!(
+                            %match_id,
+                            category = %summary.category,
+                            affected_players = summary.affected_players,
+                            "leaderboard recalculated after match correction"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %match_id,
+                            %error,
+                            "background leaderboard recalculation failed"
+                        );
+                    }
+                }
+            });
+        }
+
+        true
+    }
+
+    pub fn with_redis(mut self, redis_client: Arc<RedisClient>) -> Self {
+        self.redis_client = Some(redis_client);
+        self
     }
 
     pub fn with_event_bus(mut self, event_bus: crate::realtime::event_bus::EventBus) -> Self {
         self.event_bus = Some(event_bus);
         self
+    }
+
+    pub fn with_match_events(mut self, stream: crate::realtime::event_stream::EventStream) -> Self {
+        self.match_events = Some(stream);
+        self
+    }
+
+    async fn emit_match_state(&self, match_id: Uuid, from_status: &str, to_status: &str) {
+        let Some(stream) = &self.match_events else {
+            return;
+        };
+        let event = crate::realtime::event_stream::MatchStateEvent::new(
+            match_id,
+            from_status,
+            to_status,
+        );
+        if let Err(error) = stream.publish_match_state(&event).await {
+            tracing::warn!(%match_id, %error, "failed to publish match state event");
+        }
     }
 
     pub fn with_reputation_service(mut self, reputation_service: ReputationService) -> Self {
@@ -139,7 +223,7 @@ impl MatchService {
         &self,
         match_id: Uuid,
         user_id: Uuid,
-        request: ReportScoreRequest,
+        mut request: ReportScoreRequest,
     ) -> Result<MatchScore, ApiError> {
         // Anti-spam: log and gate before any other validation.
         // enforce_report_rate_limit inserts an attempt record first, then checks
@@ -148,6 +232,11 @@ impl MatchService {
 
         // FSM + eligibility validation
         let match_record = self.get_match_by_id(match_id).await?;
+
+        // Normalise raw scores with the game type's rounding rule before validation.
+        self.apply_score_rounding(&match_record, user_id, &mut request)
+            .await?;
+
         self.validate_score_report(&match_record, user_id).await?;
 
         // Create score record — includes opponent_score for conflict detection
@@ -244,7 +333,7 @@ impl MatchService {
         .map_err(|e| ApiError::database_error(e))?;
 
         // Update match status to disputed
-        self.update_match_status(match_id, MatchStatus::Disputed)
+        self.update_match_status(match_id, match_record.status, MatchStatus::Disputed)
             .await?;
 
         // Publish dispute event
@@ -257,6 +346,115 @@ impl MatchService {
         }))
         .await?;
 
+        self.notify_dispute_participants(
+            &match_record,
+            user_id,
+            "Match dispute opened",
+            &format!("A dispute was opened for match {match_id}."),
+        )
+        .await?;
+
+        Ok(dispute)
+    }
+
+    /// Attach freshly-hashed evidence to `user_id`'s dispute for `match_id`
+    /// (#1081), creating the dispute if they have not filed one yet. The
+    /// SHA-256 hash and S3 key are persisted so the file's integrity can be
+    /// verified later by re-downloading and re-hashing it.
+    pub async fn attach_dispute_evidence(
+        &self,
+        match_id: Uuid,
+        user_id: Uuid,
+        evidence_hash: &str,
+        evidence_s3_key: &str,
+    ) -> Result<MatchDispute, ApiError> {
+        let existing = sqlx::query_as!(
+            MatchDispute,
+            r#"
+            SELECT * FROM match_disputes
+            WHERE match_id = $1 AND disputing_player_id = $2
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+            match_id,
+            user_id
+        )
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        if let Some(dispute) = existing {
+            let updated = sqlx::query_as!(
+                MatchDispute,
+                r#"
+                UPDATE match_disputes
+                SET evidence_hash = $2, evidence_s3_key = $3
+                WHERE id = $1
+                RETURNING *
+                "#,
+                dispute.id,
+                evidence_hash,
+                evidence_s3_key
+            )
+            .fetch_one(&self.db_pool)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+            return Ok(updated);
+        }
+
+        let match_record = self.get_match_by_id(match_id).await?;
+
+        let dispute = sqlx::query_as!(
+            MatchDispute,
+            r#"
+            INSERT INTO match_disputes (
+                id, match_id, disputing_player_id, reason,
+                evidence_hash, evidence_s3_key, status, created_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8
+            ) RETURNING *
+            "#,
+            Uuid::new_v4(),
+            match_id,
+            user_id,
+            "Evidence uploaded",
+            evidence_hash,
+            evidence_s3_key,
+            DisputeStatus::Pending as _,
+            Utc::now()
+        )
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        self.update_match_status(match_id, match_record.status, MatchStatus::Disputed)
+            .await?;
+
+        self.publish_match_event(serde_json::json!({
+            "type": "disputed",
+            "match_id": match_id,
+            "tournament_id": match_record.tournament_id,
+            "user_id": user_id,
+            "reason": "Evidence uploaded"
+        }))
+        .await?;
+
+        Ok(dispute)
+    }
+
+    /// Attach evidence including IPFS CID content-addressed identifier (#1423).
+    pub async fn attach_dispute_evidence_with_cid(
+        &self,
+        match_id: Uuid,
+        user_id: Uuid,
+        evidence_hash: &str,
+        evidence_s3_key: &str,
+        ipfs_cid: Option<&str>,
+    ) -> Result<MatchDispute, ApiError> {
+        let mut dispute = self
+            .attach_dispute_evidence(match_id, user_id, evidence_hash, evidence_s3_key)
+            .await?;
+        dispute.ipfs_cid = ipfs_cid.map(str::to_string);
         Ok(dispute)
     }
 
@@ -444,7 +642,13 @@ impl MatchService {
 
         Ok(PlayerInfo {
             id: user.id,
-            username: user.username,
+            // Deleted (GDPR-erased) users surface as "Deleted Player" so match
+            // history stays readable without leaking a personal identifier.
+            username: if user.deleted_at.is_some() {
+                "Deleted Player".to_string()
+            } else {
+                user.username
+            },
             elo_rating,
             avatar_url: user.avatar_url,
         })
@@ -549,6 +753,54 @@ impl MatchService {
             .await
             .map_err(|e| ApiError::database_error(e))?
             .ok_or(ApiError::not_found("Match not found".to_string()))
+    }
+
+    /// Load the rounding rule for a game type from the `match_score_rounding`
+    /// feature flag. A missing/disabled flag or unconfigured game uses `round`.
+    async fn score_rounding_rule(
+        &self,
+        game_type: &str,
+    ) -> crate::validators::score_rounding::ScoreRoundingRule {
+        use crate::validators::score_rounding::{ScoreRoundingRule, SCORE_ROUNDING_FLAG_KEY};
+        let flags = crate::service::feature_flags::FeatureFlagService::new(self.db_pool.clone());
+        match flags.get_flag(SCORE_ROUNDING_FLAG_KEY).await {
+            Ok(flag) if flag.enabled => {
+                ScoreRoundingRule::from_flag_metadata(&flag.metadata, game_type)
+            }
+            _ => ScoreRoundingRule::default(),
+        }
+    }
+
+    /// Round `raw_score` / `raw_opponent_score` (if supplied) into the integer
+    /// score fields, logging original and rounded values for auditability.
+    async fn apply_score_rounding(
+        &self,
+        match_record: &Match,
+        user_id: Uuid,
+        request: &mut ReportScoreRequest,
+    ) -> Result<(), ApiError> {
+        use crate::validators::score_rounding::round_score;
+        let rule = self.score_rounding_rule(&match_record.game_mode).await;
+
+        if let Some(raw) = request.raw_score {
+            request.score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+        if let Some(raw) = request.raw_opponent_score {
+            request.opponent_score = round_score(rule, raw).map_err(ApiError::bad_request)?;
+        }
+
+        tracing::info!(
+            match_id = %match_record.id,
+            player_id = %user_id,
+            game_type = %match_record.game_mode,
+            rounding_rule = rule.as_str(),
+            original_score = ?request.raw_score,
+            rounded_score = request.score,
+            original_opponent_score = ?request.raw_opponent_score,
+            rounded_opponent_score = request.opponent_score,
+            "match score rounding applied"
+        );
+        Ok(())
     }
 
     async fn validate_score_report(
@@ -696,11 +948,21 @@ impl MatchService {
         .await
         .map_err(|e| ApiError::database_error(e))?;
 
+        self.emit_match_state(
+            match_id,
+            Self::match_status_name(match_record.status),
+            "completed",
+        )
+        .await;
+
         // Update Elo ratings
         self.update_elo_ratings(&match_record, winner_id).await?;
 
         // Create Elo history records
         self.create_elo_history(&match_record, winner_id).await?;
+
+        // Real-time weekly leaderboard update (Issue #1225)
+        self.update_weekly_leaderboard(&match_record, winner_id).await;
 
         // Update on-chain reputation (if service is available)
         if let Some(rep_service) = &self.reputation_service {
@@ -757,6 +1019,33 @@ impl MatchService {
         }
 
         Ok(())
+    }
+
+    async fn update_weekly_leaderboard(&self, match_record: &Match, winner_id: Option<Uuid>) {
+        use crate::service::weekly_leaderboard::{record_points, DRAW_POINTS, WIN_POINTS};
+
+        let Some(redis_client) = &self.redis_client else {
+            return;
+        };
+        let mut conn = match redis_client.get_multiplexed_async_connection().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                error!("Weekly leaderboard: redis connection failed: {}", e);
+                return;
+            }
+        };
+
+        let players = std::iter::once(match_record.player1_id).chain(match_record.player2_id);
+        for player in players {
+            let points = match winner_id {
+                Some(winner) if winner == player => WIN_POINTS,
+                Some(_) => 0,
+                None => DRAW_POINTS,
+            };
+            if let Err(e) = record_points(&mut conn, player, points).await {
+                error!("Weekly leaderboard update failed for {}: {}", player, e);
+            }
+        }
     }
 
     async fn determine_winner(&self, match_record: &Match) -> Result<Option<Uuid>, ApiError> {
@@ -1087,11 +1376,12 @@ impl MatchService {
             return Err(ApiError::bad_request("Match is not completed"));
         }
 
-        // Check if there's already a pending dispute
+        // Prevent another ticket while a dispute is pending or under review.
         let existing_dispute = sqlx::query!(
-            "SELECT id FROM match_disputes WHERE match_id = $1 AND status = $2",
+            "SELECT id FROM match_disputes WHERE match_id = $1 AND status IN ($2, $3)",
             match_record.id,
-            DisputeStatus::Pending as _
+            DisputeStatus::Pending as _,
+            DisputeStatus::UnderReview as _
         )
         .fetch_optional(&self.db_pool)
         .await
@@ -1099,16 +1389,30 @@ impl MatchService {
 
         if existing_dispute.is_some() {
             return Err(ApiError::bad_request(
-                "Dispute already exists for this match",
+                "An active dispute already exists for this match",
             ));
         }
 
         Ok(())
     }
 
+    fn match_status_name(status: MatchStatus) -> &'static str {
+        match status {
+            MatchStatus::Pending => "pending",
+            MatchStatus::Scheduled => "scheduled",
+            MatchStatus::InProgress => "in_progress",
+            MatchStatus::Completed => "completed",
+            MatchStatus::Conflict => "conflict",
+            MatchStatus::Disputed => "disputed",
+            MatchStatus::Cancelled => "cancelled",
+            MatchStatus::Abandoned => "abandoned",
+        }
+    }
+
     async fn update_match_status(
         &self,
         match_id: Uuid,
+        from_status: MatchStatus,
         status: MatchStatus,
     ) -> Result<(), ApiError> {
         if status == MatchStatus::InProgress {
@@ -1141,6 +1445,13 @@ impl MatchService {
             .await
             .map_err(|e| ApiError::database_error(e))?;
         }
+
+        self.emit_match_state(
+            match_id,
+            Self::match_status_name(from_status),
+            Self::match_status_name(status),
+        )
+        .await;
 
         Ok(())
     }
@@ -1847,6 +2158,55 @@ impl MatchService {
         Ok(())
     }
 
+    async fn notify_dispute_participants(
+        &self,
+        match_record: &Match,
+        except_user: Uuid,
+        title: &str,
+        message: &str,
+    ) -> Result<(), ApiError> {
+        let participants = [
+            Some(match_record.player1_id),
+            match_record.player2_id,
+        ];
+
+        for participant in participants.into_iter().flatten().filter(|id| *id != except_user) {
+            sqlx::query(
+                r#"
+                INSERT INTO notifications (user_id, type, title, message, link)
+                VALUES ($1, 'match_dispute', $2, $3, $4)
+                "#,
+            )
+            .bind(participant)
+            .bind(title)
+            .bind(message)
+            .bind(format!("/matches/{}/disputes", match_record.id))
+            .execute(&self.db_pool)
+            .await
+            .map_err(ApiError::database_error)?;
+        }
+        Ok(())
+    }
+
+    pub async fn start_dispute_review(&self, dispute_id: Uuid) -> Result<MatchDispute, ApiError> {
+        sqlx::query_as!(
+            MatchDispute,
+            r#"
+            UPDATE match_disputes
+            SET status = $1, admin_notes = COALESCE(admin_notes, 'Under admin review'), resolved_at = NULL
+            WHERE id = $2 AND status = $3
+            RETURNING *
+            "#,
+            DisputeStatus::UnderReview as _,
+            dispute_id,
+            DisputeStatus::Pending as _
+        )
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?
+        .ok_or_else(|| ApiError::bad_request("Dispute is not pending review"))
+    }
+
     /// Resolve a match dispute (admin function)
     pub async fn resolve_dispute(
         &self,
@@ -1855,7 +2215,23 @@ impl MatchService {
         resolution: String,
         winner_id: Option<Uuid>,
     ) -> Result<MatchDispute, ApiError> {
-        // Update dispute record
+        if resolution.trim().is_empty() {
+            return Err(ApiError::bad_request("Resolution must not be empty"));
+        }
+
+        let existing = self.get_dispute(dispute_id).await?;
+        if matches!(existing.status, DisputeStatus::Resolved | DisputeStatus::Rejected) {
+            return Err(ApiError::conflict("Dispute is already closed"));
+        }
+        if let Some(new_winner) = winner_id {
+            let match_record = self.get_match_by_id(existing.match_id).await?;
+            if match_record.player1_id != new_winner
+                && match_record.player2_id != Some(new_winner)
+            {
+                return Err(ApiError::bad_request("Winner is not a player in this match"));
+            }
+        }
+
         let dispute = sqlx::query_as!(
             MatchDispute,
             r#"
@@ -1890,10 +2266,79 @@ impl MatchService {
             let match_record = self.get_match_by_id(dispute.match_id).await?;
             self.update_elo_ratings(&match_record, Some(new_winner))
                 .await?;
+
+            // Enqueue background leaderboard recalculation for all affected players.
+            self.enqueue_leaderboard_recalculation(dispute.match_id);
         }
+
+        let match_record = self.get_match_by_id(dispute.match_id).await?;
+        self.update_match_status(match_record.id, match_record.status, MatchStatus::Completed)
+            .await?;
+        self.notify_dispute_participants(
+            &match_record,
+            Uuid::nil(),
+            "Match dispute upheld",
+            &format!("Dispute {dispute_id} was upheld: {resolution}"),
+        )
+        .await?;
 
         tracing::info!("Dispute {} resolved by admin {}", dispute_id, admin_id);
         Ok(dispute)
+    }
+
+    /// Admin correction of a completed match result.
+    ///
+    /// Updates the match's winner/scores and enqueues an asynchronous
+    /// leaderboard recalculation for all affected players (deduplicated within
+    /// a 10-second window).
+    pub async fn correct_match_result(
+        &self,
+        match_id: Uuid,
+        admin_id: Uuid,
+        new_winner_id: Option<Uuid>,
+        player1_score: Option<i32>,
+        player2_score: Option<i32>,
+    ) -> Result<Match, ApiError> {
+        let match_record = self.get_match_by_id(match_id).await?;
+
+        if let Some(winner) = new_winner_id {
+            if match_record.player1_id != winner && match_record.player2_id != Some(winner) {
+                return Err(ApiError::bad_request(
+                    "Winner is not a player in this match",
+                ));
+            }
+        }
+
+        let updated = sqlx::query_as::<_, Match>(
+            r#"
+            UPDATE matches
+            SET winner_id = $1,
+                player1_score = COALESCE($2, player1_score),
+                player2_score = COALESCE($3, player2_score),
+                updated_at = $4
+            WHERE id = $5
+            RETURNING *
+            "#,
+        )
+        .bind(new_winner_id)
+        .bind(player1_score)
+        .bind(player2_score)
+        .bind(Utc::now())
+        .bind(match_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        // Enqueue background leaderboard recalculation (deduplicated within 10s).
+        self.enqueue_leaderboard_recalculation(match_id);
+
+        tracing::info!(
+            %match_id,
+            %admin_id,
+            ?new_winner_id,
+            "Match result corrected by admin"
+        );
+        Ok(updated)
     }
 
     /// Reject a match dispute
@@ -1903,6 +2348,15 @@ impl MatchService {
         admin_id: Uuid,
         reason: String,
     ) -> Result<MatchDispute, ApiError> {
+        if reason.trim().is_empty() {
+            return Err(ApiError::bad_request("Rejection reason must not be empty"));
+        }
+
+        let existing = self.get_dispute(dispute_id).await?;
+        if matches!(existing.status, DisputeStatus::Resolved | DisputeStatus::Rejected) {
+            return Err(ApiError::conflict("Dispute is already closed"));
+        }
+
         let dispute = sqlx::query_as!(
             MatchDispute,
             r#"
@@ -1920,6 +2374,17 @@ impl MatchService {
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| ApiError::database_error(e))?;
+
+        let match_record = self.get_match_by_id(dispute.match_id).await?;
+        self.update_match_status(match_record.id, match_record.status, MatchStatus::Completed)
+            .await?;
+        self.notify_dispute_participants(
+            &match_record,
+            Uuid::nil(),
+            "Match dispute rejected",
+            &format!("Dispute {dispute_id} was rejected: {reason}"),
+        )
+        .await?;
 
         tracing::info!("Dispute {} rejected by admin {}", dispute_id, admin_id);
         Ok(dispute)
@@ -1951,6 +2416,13 @@ impl MatchService {
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| ApiError::database_error(e))?;
+
+        self.emit_match_state(
+            match_id,
+            Self::match_status_name(match_record.status),
+            "in_progress",
+        )
+        .await;
 
         // Publish match started event
         self.publish_match_event(serde_json::json!({
@@ -2000,6 +2472,13 @@ impl MatchService {
         .await
         .map_err(|e| ApiError::database_error(e))?;
 
+        self.emit_match_state(
+            match_id,
+            Self::match_status_name(match_record.status),
+            "scheduled",
+        )
+        .await;
+
         // Publish match scheduled event
         self.publish_match_event(serde_json::json!({
             "type": "scheduled",
@@ -2043,6 +2522,13 @@ impl MatchService {
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| ApiError::database_error(e))?;
+
+        self.emit_match_state(
+            match_id,
+            Self::match_status_name(match_record.status),
+            "cancelled",
+        )
+        .await;
 
         tracing::info!("Match {} cancelled. Reason: {:?}", match_id, reason);
         Ok(updated_match)
@@ -2109,11 +2595,12 @@ impl MatchService {
             MatchDispute,
             r#"
             SELECT * FROM match_disputes
-            WHERE status = $1
+            WHERE status IN ($1, $2)
             ORDER BY created_at ASC
-            LIMIT $2 OFFSET $3
+            LIMIT $3 OFFSET $4
             "#,
             DisputeStatus::Pending as _,
+            DisputeStatus::UnderReview as _,
             per_page,
             offset
         )
@@ -2122,8 +2609,9 @@ impl MatchService {
         .map_err(|e| ApiError::database_error(e))?;
 
         let total = sqlx::query!(
-            "SELECT COUNT(*) as count FROM match_disputes WHERE status = $1",
-            DisputeStatus::Pending as _
+            "SELECT COUNT(*) as count FROM match_disputes WHERE status IN ($1, $2)",
+            DisputeStatus::Pending as _,
+            DisputeStatus::UnderReview as _
         )
         .fetch_one(&self.db_pool)
         .await
@@ -2197,5 +2685,228 @@ impl MatchService {
         let new_player2_elo = new_player2_elo.max(100).min(3000);
 
         (new_player1_elo, new_player2_elo)
+    }
+}
+
+// ============================================================
+// Bulk match ingestion (Issue #bulk-ingest)
+// ============================================================
+
+impl MatchService {
+    /// Persist up to 500 fully-reported match results in a single call.
+    ///
+    /// Each item in `items` is validated independently against game-specific
+    /// rules before any database work is attempted.  Items that fail
+    /// validation are recorded as errors and skipped; the remaining items are
+    /// persisted inside individual transactions so a single DB failure cannot
+    /// roll back the entire batch.
+    ///
+    /// Returns a [`BulkMatchIngestResponse`] whose `results` vec has exactly
+    /// one entry per input item, in submission order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] when the batch is empty or exceeds the
+    /// 500-item hard limit.  Individual item failures are reported inside the
+    /// response body, not as top-level errors.
+    pub async fn bulk_ingest_matches(
+        &self,
+        items: Vec<crate::models::BulkMatchResultItem>,
+    ) -> Result<crate::models::BulkMatchIngestResponse, ApiError> {
+        use crate::models::{
+            BulkItemStatus, BulkMatchIngestResponse, BulkMatchItemResult, MatchStatus, MatchType,
+        };
+        use crate::validators::custom::validate_bulk_match_result;
+        use chrono::{TimeZone, Utc};
+
+        const MAX_BATCH: usize = 500;
+
+        if items.is_empty() {
+            return Err(ApiError::bad_request("batch must contain at least one item"));
+        }
+        if items.len() > MAX_BATCH {
+            return Err(ApiError::bad_request(format!(
+                "batch exceeds the maximum of {MAX_BATCH} items (got {})",
+                items.len()
+            )));
+        }
+
+        let total = items.len();
+        let mut results: Vec<BulkMatchItemResult> = Vec::with_capacity(total);
+
+        for item in &items {
+            // ── Step 1: game-specific validation ─────────────────────────
+            if let Err(reason) = validate_bulk_match_result(item) {
+                results.push(BulkMatchItemResult {
+                    index: item.index,
+                    status: BulkItemStatus::Error,
+                    match_id: None,
+                    reason: Some(reason),
+                });
+                continue;
+            }
+
+            // ── Step 2: resolve match type ────────────────────────────────
+            let match_type = match item
+                .match_type
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("tournament") => MatchType::Tournament,
+                Some("ranked") => MatchType::Ranked,
+                Some("practice") => MatchType::Practice,
+                _ => MatchType::Casual,
+            };
+
+            // ── Step 3: resolve optional timestamps ───────────────────────
+            let completed_at: Option<chrono::DateTime<Utc>> = item
+                .completed_at
+                .and_then(|ts| Utc.timestamp_opt(ts, 0).single());
+
+            // ── Step 4: snapshot Elo for both players ─────────────────────
+            let player1_elo = match self.get_user_elo(item.player1_id, &item.game_mode).await {
+                Ok(e) => Some(e),
+                Err(_) => None,
+            };
+            let player2_elo = match self.get_user_elo(item.player2_id, &item.game_mode).await {
+                Ok(e) => Some(e),
+                Err(_) => None,
+            };
+
+            // ── Step 5: insert the match row ──────────────────────────────
+            let match_id = Uuid::new_v4();
+            let now = Utc::now();
+
+            let insert_result = sqlx::query_as!(
+                Match,
+                r#"
+                INSERT INTO matches (
+                    id, tournament_id, round_id, match_type, status,
+                    player1_id, player2_id, winner_id,
+                    player1_score, player2_score,
+                    player1_elo_before, player2_elo_before,
+                    game_mode, match_duration, completed_at,
+                    created_at, updated_at
+                ) VALUES (
+                    $1,  $2,  $3,  $4,  $5,
+                    $6,  $7,  $8,
+                    $9,  $10,
+                    $11, $12,
+                    $13, $14, $15,
+                    $16, $17
+                ) RETURNING *
+                "#,
+                match_id,
+                item.tournament_id,
+                item.round_id,
+                match_type as _,
+                MatchStatus::Completed as _,
+                item.player1_id,
+                item.player2_id,
+                item.winner_id,
+                item.player1_score,
+                item.player2_score,
+                player1_elo,
+                player2_elo,
+                item.game_mode,
+                item.match_duration,
+                completed_at,
+                now,
+                now,
+            )
+            .fetch_one(&self.db_pool)
+            .await;
+
+            match insert_result {
+                Err(e) => {
+                    results.push(BulkMatchItemResult {
+                        index: item.index,
+                        status: BulkItemStatus::Error,
+                        match_id: None,
+                        reason: Some(format!("database error: {e}")),
+                    });
+                    continue;
+                }
+                Ok(match_record) => {
+                    // ── Step 6: record the score rows for both players ────
+                    // We attempt to insert score rows but do not fail the
+                    // whole item if the score insert errors — the match row
+                    // has already been committed and that is the authoritative
+                    // record.
+                    let _ = sqlx::query!(
+                        r#"
+                        INSERT INTO match_scores
+                            (id, match_id, player_id, score, opponent_score,
+                             proof_url, telemetry_data, submitted_at, verified)
+                        VALUES
+                            ($1, $2, $3, $4, $5, $6, $7, $8, false),
+                            ($9, $10, $11, $12, $13, $14, $15, $16, false)
+                        "#,
+                        Uuid::new_v4(),
+                        match_record.id,
+                        item.player1_id,
+                        item.player1_score,
+                        item.player2_score,
+                        item.proof_url,
+                        item.telemetry_data,
+                        now,
+                        Uuid::new_v4(),
+                        match_record.id,
+                        item.player2_id,
+                        item.player2_score,
+                        item.player1_score,
+                        item.proof_url,
+                        item.telemetry_data,
+                        now,
+                    )
+                    .execute(&self.db_pool)
+                    .await;
+
+                    // ── Step 7: update Elo ratings ────────────────────────
+                    // Fire-and-forget: Elo update failure must not cause the
+                    // bulk item to be reported as an error.  The match row is
+                    // already durable; Elo can be recomputed offline.
+                    let _ = self
+                        .update_elo_ratings(
+                            match_record.id,
+                            item.player1_id,
+                            item.player2_id,
+                            item.winner_id,
+                            &item.game_mode,
+                        )
+                        .await;
+
+                    // ── Step 8: publish match-completed event ─────────────
+                    let event_payload = serde_json::json!({
+                        "event":    "bulk_match_completed",
+                        "match_id": match_record.id,
+                        "player1":  item.player1_id,
+                        "player2":  item.player2_id,
+                        "winner":   item.winner_id,
+                        "game_id":  item.game_id,
+                        "game_mode": item.game_mode,
+                    });
+                    let _ = self.publish_match_event(event_payload).await;
+
+                    results.push(BulkMatchItemResult {
+                        index: item.index,
+                        status: BulkItemStatus::Ok,
+                        match_id: Some(match_record.id),
+                        reason: None,
+                    });
+                }
+            }
+        }
+
+        let succeeded = results.iter().filter(|r| r.status == BulkItemStatus::Ok).count();
+        let failed = results.iter().filter(|r| r.status == BulkItemStatus::Error).count();
+
+        Ok(BulkMatchIngestResponse {
+            total,
+            succeeded,
+            failed,
+            results,
+        })
     }
 }

@@ -1,4 +1,4 @@
-# Contributing to ArenaX
+# Contributing to ArenaX gaming intricate
 
 ## Branches
 
@@ -27,7 +27,7 @@ migration: add governance tables
 
 Types: `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `migration`, `contract`
 
-## Development setup
+## Development setup.
 
 ### Backend (Rust)
 ```bash
@@ -63,7 +63,7 @@ npm run build
 
 ## Pull requests
 
-- Keep PRs focused — one concern per PR
+- Keep PRs focused — one concern per PR.
 - All CI checks must pass before merge
 - Smart contract changes require two approvals
 - DB migrations must include a `.down.sql`

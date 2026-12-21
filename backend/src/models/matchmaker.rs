@@ -58,15 +58,23 @@ pub struct UserElo {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One immutable ELO snapshot for a player after a resolved match (#1400).
+///
+/// Field names mirror the `elo_history` table (rating_before/rating_after/
+/// rating_change) so this struct decodes rows returned by the API.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct EloHistory {
     pub id: Uuid,
     pub user_id: Uuid,
     pub game: String,
-    pub old_rating: i32,
-    pub new_rating: i32,
-    pub change_amount: i32,
-    pub match_id: Uuid,
+    pub match_id: Option<Uuid>,
+    pub rating_before: i32,
+    pub rating_after: i32,
+    pub rating_change: i32,
+    pub opponent_id: Option<Uuid>,
+    pub opponent_rating: Option<i32>,
+    /// 0 = win, 1 = loss, 2 = draw (core migration encoding).
+    pub result: i32,
     pub created_at: DateTime<Utc>,
 }
 
@@ -119,6 +127,51 @@ pub struct MatchmakingStats {
     pub games: Vec<GameQueueStats>,
     pub matches_created_last_hour: i64,
     pub average_wait_time: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct WaitTimePercentiles {
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerGameMetrics {
+    pub game: String,
+    pub queue_depth: usize,
+    pub avg_match_quality: f64,
+    pub wait_time_percentiles: WaitTimePercentiles,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyAggregate {
+    pub hour_timestamp: i64,
+    pub total_matches_created: i64,
+    pub avg_queue_depth: f64,
+    pub avg_match_quality: f64,
+    pub wait_time_p50: f64,
+    pub wait_time_p95: f64,
+    pub wait_time_p99: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchmakingAlert {
+    pub alert_type: String,
+    pub game: Option<String>,
+    pub game_mode: Option<String>,
+    pub queue_depth: usize,
+    pub message: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchmakingMetricsDashboard {
+    pub per_game_metrics: Vec<PerGameMetrics>,
+    pub global_wait_time_percentiles: WaitTimePercentiles,
+    pub total_queue_depth: usize,
+    pub hourly_aggregates: Vec<HourlyAggregate>,
+    pub alerts: Vec<MatchmakingAlert>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
   BracketData,
@@ -24,6 +24,16 @@ import { cn } from "@/lib/utils";
 interface SingleEliminationBracketProps {
   bracketData: BracketData;
   currentUserId?: string;
+  /**
+   * A match id to visually highlight and auto-scroll into view — driven by
+   * the `?match=` deep-link query param (#1089).
+   */
+  highlightedMatchId?: string | null;
+}
+
+/** DOM id for a bracket match card, used to scroll a deep-linked match into view. */
+export function bracketMatchDomId(matchId: string): string {
+  return `bracket-match-${matchId}`;
 }
 
 const ROUND_WIDTH = 280;
@@ -35,8 +45,18 @@ const COLUMN_HEADER_HEIGHT = 56;
 export function SingleEliminationBracket({
   bracketData,
   currentUserId,
+  highlightedMatchId,
 }: SingleEliminationBracketProps) {
   const [selectedMatch, setSelectedMatch] = useState<BracketMatch | null>(null);
+  const [mobileView, setMobileView] = useState<"rounds" | "bracket">("rounds");
+  const [activeRoundNumber, setActiveRoundNumber] = useState<number>(1);
+
+  // Deep link (#1089): scroll the shared match into view once its card exists.
+  useEffect(() => {
+    if (!highlightedMatchId) return;
+    const el = document.getElementById(bracketMatchDomId(highlightedMatchId));
+    el?.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+  }, [highlightedMatchId]);
 
   const processedBracketData = useMemo(() => {
     const markPlayer = (player: BracketMatch["player1"]) =>
@@ -57,6 +77,15 @@ export function SingleEliminationBracket({
       })),
     };
   }, [bracketData, currentUserId]);
+
+  const primarySection = processedBracketData.sections[0];
+  const allRounds = useMemo(() => {
+    return primarySection?.rounds ?? [];
+  }, [primarySection]);
+
+  const selectedRound = useMemo(() => {
+    return allRounds.find((r) => r.roundNumber === activeRoundNumber) ?? allRounds[0];
+  }, [allRounds, activeRoundNumber]);
 
   return (
     <div className="space-y-8">
@@ -83,13 +112,112 @@ export function SingleEliminationBracket({
             </div>
           </div>
 
-          <div className="space-y-8 overflow-x-auto pb-3">
+          {/* Mobile view (< md): Alternate round view vs scrollable bracket tree */}
+          <div className="md:hidden">
+            <div className="mb-4 flex items-center rounded-xl border border-white/10 bg-slate-900/80 p-1">
+              <button
+                type="button"
+                onClick={() => setMobileView("rounds")}
+                className={cn(
+                  "flex-1 rounded-lg py-2 px-3 text-xs font-medium transition-colors min-h-[38px]",
+                  mobileView === "rounds"
+                    ? "bg-primary text-white shadow-sm"
+                    : "text-muted-foreground hover:text-white"
+                )}
+              >
+                Round View
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileView("bracket")}
+                className={cn(
+                  "flex-1 rounded-lg py-2 px-3 text-xs font-medium transition-colors min-h-[38px]",
+                  mobileView === "bracket"
+                    ? "bg-primary text-white shadow-sm"
+                    : "text-muted-foreground hover:text-white"
+                )}
+              >
+                Bracket Tree
+              </button>
+            </div>
+
+            {mobileView === "rounds" ? (
+              <div className="space-y-4">
+                <div
+                  className="flex gap-2 overflow-x-auto pb-2 scrollbar-none"
+                  role="tablist"
+                  aria-label="Tournament rounds"
+                >
+                  {allRounds.map((round) => (
+                    <button
+                      key={round.roundNumber}
+                      role="tab"
+                      aria-selected={round.roundNumber === (selectedRound?.roundNumber ?? 1)}
+                      onClick={() => setActiveRoundNumber(round.roundNumber)}
+                      className={cn(
+                        "whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-medium transition-colors min-h-[44px]",
+                        round.roundNumber === (selectedRound?.roundNumber ?? 1)
+                          ? "border border-cyan-400/40 bg-cyan-500/20 text-cyan-200"
+                          : "bg-white/5 text-muted-foreground hover:bg-white/10"
+                      )}
+                    >
+                      {round.roundName ?? `Round ${round.roundNumber}`} ({round.matches.length})
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-3">
+                  {selectedRound?.matches.map((match) => (
+                    <MatchCard
+                      key={match.id}
+                      match={match}
+                      isActive={processedBracketData.activeMatchIds?.includes(match.id) ?? false}
+                      onClick={() => setSelectedMatch(match)}
+                      isHighlighted={match.id === highlightedMatchId}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="mb-2 flex items-center justify-between rounded-lg bg-white/5 px-3 py-1.5 text-xs text-muted-foreground">
+                  <span>← Swipe horizontally to explore →</span>
+                  <span className="font-mono text-[10px] uppercase">Scrollable</span>
+                </div>
+                <div
+                  role="region"
+                  aria-label="Tournament bracket scroll area"
+                  tabIndex={0}
+                  className="space-y-8 overflow-x-auto pb-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-xl"
+                >
+                  {processedBracketData.sections.map((section) => (
+                    <BracketSectionBoard
+                      key={section.id}
+                      section={section}
+                      activeMatchIds={processedBracketData.activeMatchIds ?? []}
+                      onMatchClick={setSelectedMatch}
+                      highlightedMatchId={highlightedMatchId ?? null}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Desktop view (>= md): Full horizontal scrollable bracket */}
+          <div
+            role="region"
+            aria-label="Tournament bracket tree"
+            tabIndex={0}
+            className="hidden md:block space-y-8 overflow-x-auto pb-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-xl"
+          >
             {processedBracketData.sections.map((section) => (
               <BracketSectionBoard
                 key={section.id}
                 section={section}
                 activeMatchIds={processedBracketData.activeMatchIds ?? []}
                 onMatchClick={setSelectedMatch}
+                highlightedMatchId={highlightedMatchId ?? null}
               />
             ))}
           </div>
@@ -171,10 +299,12 @@ function BracketSectionBoard({
   section,
   activeMatchIds,
   onMatchClick,
+  highlightedMatchId,
 }: {
   section: BracketSection;
   activeMatchIds: string[];
   onMatchClick: (match: BracketMatch) => void;
+  highlightedMatchId?: string | null;
 }) {
   const maxMatches = Math.max(...section.rounds.map((round) => round.matches.length));
   const boardHeight = maxMatches * MATCH_HEIGHT + (maxMatches - 1) * VERTICAL_GAP;
@@ -278,6 +408,7 @@ function BracketSectionBoard({
                     match={match}
                     isActive={activeMatchIds.includes(match.id)}
                     onClick={() => onMatchClick(match)}
+                    isHighlighted={match.id === highlightedMatchId}
                   />
                 </div>
               ))}
@@ -293,25 +424,30 @@ function MatchCard({
   match,
   isActive,
   onClick,
+  isHighlighted = false,
 }: {
   match: BracketMatch;
   isActive: boolean;
   onClick: () => void;
+  isHighlighted?: boolean;
 }) {
   const isCurrentUserMatch = Boolean(match.player1?.isCurrentUser || match.player2?.isCurrentUser);
 
   return (
-    <div className="group relative">
+    <div id={bracketMatchDomId(match.id)} className="group relative">
       <button
         type="button"
         onClick={onClick}
+        aria-label={`${match.label ?? `Match ${match.matchNumber}`}: ${match.player1?.username ?? "TBD"} vs ${match.player2?.username ?? "TBD"}`}
         className={cn(
-          "w-full rounded-[24px] border p-4 text-left transition duration-200",
+          "w-full rounded-[24px] border p-4 text-left transition duration-200 min-h-[44px]",
           "bg-slate-950/80 shadow-[0_16px_40px_-30px_rgba(15,23,42,1)]",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950",
           isCurrentUserMatch && "border-cyan-400/70 bg-cyan-400/10 shadow-[0_20px_50px_-35px_rgba(34,211,238,0.8)]",
           isActive && "border-emerald-400/70 bg-emerald-400/10 shadow-[0_20px_50px_-35px_rgba(52,211,153,0.8)]",
           match.status === "disputed" && "border-rose-400/70 bg-rose-500/10",
           !isCurrentUserMatch && !isActive && match.status !== "disputed" && "border-white/10 hover:border-white/25 hover:bg-white/10",
+          isHighlighted && "ring-4 ring-amber-400 ring-offset-2 ring-offset-slate-950 animate-pulse",
         )}
       >
         <div className="mb-3 flex items-center justify-between gap-3">

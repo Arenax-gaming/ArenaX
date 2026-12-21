@@ -3,33 +3,295 @@ use crate::db::DbPool;
 use crate::models::*;
 use crate::service::soroban_service::{SorobanService, TxStatus};
 use crate::service::stellar_service::stellar_strkey_encode;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use redis::Client as RedisClient;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct JobRecord {
+    pub id: Uuid,
+    pub job_type: String,
+    pub payload: serde_json::Value,
+    pub status: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub next_run_at: DateTime<Utc>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RefundStatus {
+    Success,
+    AlreadyRefunded,
+    Pending,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefundReportItem {
+    pub user_id: Uuid,
+    pub amount: i64,
+    pub currency: String,
+    pub status: RefundStatus,
+    pub reference: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TournamentRefundSummaryReport {
+    pub tournament_id: Uuid,
+    pub total_registrants: usize,
+    pub paid_registrants: usize,
+    pub refunded_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub items: Vec<RefundReportItem>,
+    pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct JobQueue {
+    db_pool: DbPool,
+}
+
+impl JobQueue {
+    pub fn new(db_pool: DbPool) -> Self {
+        Self { db_pool }
+    }
+
+    pub async fn enqueue(
+        &self,
+        job_type: &str,
+        payload: serde_json::Value,
+    ) -> Result<JobRecord, ApiError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+
+        sqlx::query!(
+            r#"
+            INSERT INTO jobs (id, job_type, payload, status, attempts, max_attempts, next_run_at, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "#,
+            id,
+            job_type,
+            payload,
+            "pending",
+            0i32,
+            3i32,
+            now,
+            now,
+            now
+        )
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        self.get_by_id(id).await
+    }
+
+    pub async fn get_by_id(&self, job_id: Uuid) -> Result<JobRecord, ApiError> {
+        let job: JobRecord = sqlx::query_as(
+            r#"
+            SELECT id, job_type, payload, status, attempts, max_attempts, next_run_at, result, error, created_at, updated_at, started_at, completed_at
+            FROM jobs
+            WHERE id = $1
+            "#,
+        )
+        .bind(job_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        Ok(job)
+    }
+
+    pub async fn claim_next_job(&self) -> Result<Option<JobRecord>, ApiError> {
+        let job: Option<JobRecord> = sqlx::query_as(
+            r#"
+            SELECT id, job_type, payload, status, attempts, max_attempts, next_run_at, result, error, created_at, updated_at, started_at, completed_at
+            FROM jobs
+            WHERE status = 'pending'
+              AND attempts < max_attempts
+              AND next_run_at <= NOW()
+            ORDER BY next_run_at ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        if let Some(job) = job.clone() {
+            sqlx::query!(
+                r#"
+                UPDATE jobs
+                SET status = 'running', started_at = NOW(), updated_at = NOW(), attempts = attempts + 1
+                WHERE id = $1
+                "#,
+                job.id
+            )
+            .execute(&self.db_pool)
+            .await
+            .map_err(ApiError::database_error)?;
+        }
+
+        Ok(job)
+    }
+
+    pub async fn mark_done(
+        &self,
+        job_id: Uuid,
+        result: serde_json::Value,
+    ) -> Result<(), ApiError> {
+        sqlx::query!(
+            r#"
+            UPDATE jobs
+            SET status = 'done', result = $2, error = NULL, updated_at = NOW(), completed_at = NOW()
+            WHERE id = $1
+            "#,
+            job_id,
+            result
+        )
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        Ok(())
+    }
+
+    pub async fn mark_failed(
+        &self,
+        job_id: Uuid,
+        attempts: i32,
+        max_attempts: i32,
+        error: &str,
+    ) -> Result<(), ApiError> {
+        let should_retry = attempts < max_attempts;
+        if should_retry {
+            let backoff_secs = 30_i64 * (1_i64 << attempts.min(3));
+            let next_run_at = Utc::now() + chrono::Duration::seconds(backoff_secs);
+            sqlx::query!(
+                r#"
+                UPDATE jobs
+                SET status = 'pending', error = $2, updated_at = NOW(), next_run_at = $3
+                WHERE id = $1
+                "#,
+                job_id,
+                error,
+                next_run_at
+            )
+            .execute(&self.db_pool)
+            .await
+            .map_err(ApiError::database_error)?;
+        } else {
+            sqlx::query!(
+                r#"
+                UPDATE jobs
+                SET status = 'failed', error = $2, updated_at = NOW(), completed_at = NOW()
+                WHERE id = $1
+                "#,
+                job_id,
+                error
+            )
+            .execute(&self.db_pool)
+            .await
+            .map_err(ApiError::database_error)?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn record_dead_letter(
+        &self,
+        job_id: Option<Uuid>,
+        payload: serde_json::Value,
+        error: &str,
+    ) -> Result<(), ApiError> {
+        sqlx::query!(
+            r#"
+            INSERT INTO job_dead_letters (id, job_id, payload, error, created_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            "#,
+            Uuid::new_v4(),
+            job_id,
+            payload,
+            error
+        )
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        Ok(())
+    }
+}
+
 pub struct TournamentService {
     db_pool: DbPool,
+    pub job_queue: Arc<JobQueue>,
     redis_client: Option<Arc<RedisClient>>,
     soroban_service: Option<Arc<SorobanService>>,
     prize_contract_id: Option<String>,
     admin_secret: Option<String>,
+    /// Distributed lock and versioned status (Issue #1253).
+    state_backend: Option<crate::service::distributed_tournament_state::TournamentStateBackend>,
+    instance_id: String,
+    sponsored_tokens: Option<Arc<crate::service::sponsored_tokens::SponsoredTokens>>,
+    /// Push delivery for auto-scheduled match slots (#1720). Without one,
+    /// notifications fall back to in-app rows.
+    push_service: Option<Arc<crate::service::PushNotificationService>>,
 }
 
 impl TournamentService {
     pub fn new(db_pool: DbPool) -> Self {
         Self {
-            db_pool,
+            db_pool: db_pool.clone(),
+            job_queue: Arc::new(JobQueue::new(db_pool)),
             redis_client: None,
             soroban_service: None,
             prize_contract_id: None,
             admin_secret: None,
+            state_backend: None,
+            instance_id: format!("tournament-{}", Uuid::new_v4()),
+            sponsored_tokens: None,
+            push_service: None,
         }
+    }
+
+    pub fn with_push_notifications(
+        mut self,
+        push_service: Arc<crate::service::PushNotificationService>,
+    ) -> Self {
+        self.push_service = Some(push_service);
+        self
+    }
+
+    pub fn with_sponsored_tokens(
+        mut self,
+        sponsored_tokens: Arc<crate::service::sponsored_tokens::SponsoredTokens>,
+    ) -> Self {
+        self.sponsored_tokens = Some(sponsored_tokens);
+        self
+    }
+
+    pub fn with_state_backend(
+        mut self,
+        backend: crate::service::distributed_tournament_state::TournamentStateBackend,
+    ) -> Self {
+        self.state_backend = Some(backend);
+        self
     }
 
     pub fn with_redis(mut self, redis_client: Arc<RedisClient>) -> Self {
@@ -49,6 +311,107 @@ impl TournamentService {
         self.prize_contract_id = Some(prize_contract_id);
         self.admin_secret = Some(admin_secret);
         self
+    }
+
+    /// Purchase a tournament sponsorship package and deploy the sponsored-token contract (#1419)
+    pub async fn purchase_sponsor_package(
+        &self,
+        tournament_id: Uuid,
+        sponsor_id: &str,
+        tier: crate::service::sponsored_tokens::SponsorPackageTier,
+    ) -> Result<crate::service::sponsored_tokens::TournamentSponsorship, ApiError> {
+        let tokens = self
+            .sponsored_tokens
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::service::sponsored_tokens::SponsoredTokens::new()));
+
+        let sponsorship = tokens
+            .purchase_package(tournament_id, sponsor_id, tier)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+        self.publish_tournament_event(serde_json::json!({
+            "type": "sponsorship_purchased",
+            "tournament_id": tournament_id,
+            "sponsor_id": sponsorship.sponsor_id.clone(),
+            "contract_address": sponsorship.contract_address.clone(),
+            "tier": sponsorship.package.tier.to_string(),
+            "on_chain_status": sponsorship.on_chain_status.clone(),
+        }))
+        .await
+        .ok();
+
+        Ok(sponsorship)
+    }
+
+    /// Retrieve active sponsorship for a tournament (#1419)
+    pub async fn get_tournament_sponsorship(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<Option<crate::service::sponsored_tokens::TournamentSponsorship>, ApiError> {
+        if let Some(tokens) = &self.sponsored_tokens {
+            Ok(tokens.get_sponsorship(tournament_id).await)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn enqueue_generate_bracket_job(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<JobRecord, ApiError> {
+        self.job_queue
+            .enqueue(
+                "generate_bracket",
+                serde_json::json!({ "tournament_id": tournament_id }),
+            )
+            .await
+    }
+
+    pub async fn enqueue_prize_distribution_job(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<JobRecord, ApiError> {
+        self.job_queue
+            .enqueue(
+                "distribute_prizes",
+                serde_json::json!({ "tournament_id": tournament_id }),
+            )
+            .await
+    }
+
+    pub async fn get_job_status(&self, job_id: Uuid) -> Result<JobRecord, ApiError> {
+        self.job_queue.get_by_id(job_id).await
+    }
+
+    pub async fn process_job(&self, job: JobRecord) -> Result<serde_json::Value, ApiError> {
+        let tournament_id: Uuid = serde_json::from_value(
+            job.payload
+                .get("tournament_id")
+                .cloned()
+                .ok_or_else(|| ApiError::bad_request("Missing tournament_id in job payload"))?,
+        )
+        .map_err(|_| ApiError::bad_request("Invalid tournament_id in job payload"))?;
+
+        let result = match job.job_type.as_str() {
+            "generate_bracket" => {
+                let lock = self.acquire_bracket_write_lock(tournament_id).await?;
+                let result = self
+                    .versioned_bracket_write(tournament_id, self.generate_tournament_bracket(tournament_id))
+                    .await;
+                self.release_bracket_write_lock(lock).await;
+                result?;
+                serde_json::json!({ "tournament_id": tournament_id, "status": "done" })
+            }
+            "distribute_prizes" => {
+                self.trigger_prize_distribution(tournament_id).await?;
+                serde_json::json!({ "tournament_id": tournament_id, "status": "done" })
+            }
+            _ => return Err(ApiError::bad_request(format!("Unknown job type: {}", job.job_type))),
+        };
+
+        self.job_queue.mark_done(job.id, result.clone()).await?;
+        Ok(result)
     }
 
     /// Create a new tournament
@@ -169,7 +532,7 @@ impl TournamentService {
             SELECT t.*, COUNT(tp.id) as current_participants
             FROM tournaments t
             LEFT JOIN tournament_participants tp ON t.id = tp.tournament_id
-            WHERE ($1::text IS NULL OR t.status = $1::tournament_status)
+            WHERE ($1::int4 IS NULL OR t.status = $1)
             AND ($2::text IS NULL OR t.game = $2)
             GROUP BY t.id
             ORDER BY t.created_at DESC
@@ -189,7 +552,7 @@ impl TournamentService {
             r#"
             SELECT COUNT(*) as count
             FROM tournaments t
-            WHERE ($1::text IS NULL OR t.status = $1::tournament_status)
+            WHERE ($1::int4 IS NULL OR t.status = $1)
             AND ($2::text IS NULL OR t.game = $2)
             "#,
             status_filter.map(|s| s as i32),
@@ -415,7 +778,7 @@ impl TournamentService {
         let username = self
             .get_user_username(user_id)
             .await
-            .unwrap_or_else(|| "Unknown".to_string());
+            .unwrap_or_else(|_| "Unknown".to_string());
 
         let participant_count = self
             .get_participant_count(tournament_id)
@@ -436,27 +799,196 @@ impl TournamentService {
         Ok(participant)
     }
 
+    async fn lock_tournament(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<
+        Option<crate::service::distributed_tournament_state::StateLock>,
+        ApiError,
+    > {
+        let Some(backend) = &self.state_backend else {
+            return Ok(None);
+        };
+        use crate::service::distributed_tournament_state::StateError;
+        match backend.acquire(&self.instance_id, tournament_id).await {
+            Ok(lock) => Ok(Some(lock)),
+            Err(StateError::Held { owner }) => Err(ApiError::conflict(format!(
+                "Tournament {tournament_id} is locked by {owner}"
+            ))),
+            Err(StateError::Redis(message)) => Err(ApiError::RedisError(message)),
+            Err(error) => Err(ApiError::conflict(error.to_string())),
+        }
+    }
+
+    async fn state_version(&self, tournament_id: Uuid) -> Result<u64, ApiError> {
+        let Some(backend) = &self.state_backend else {
+            return Ok(0);
+        };
+        use crate::service::distributed_tournament_state::StateError;
+        match backend.read(tournament_id).await {
+            Ok(Some(snapshot)) => Ok(snapshot.version),
+            Ok(None) => Ok(0),
+            Err(StateError::Redis(message)) => Err(ApiError::RedisError(message)),
+            Err(error) => Err(ApiError::conflict(error.to_string())),
+        }
+    }
+
+    async fn finish_tournament_lock(
+        &self,
+        lock: Option<&crate::service::distributed_tournament_state::StateLock>,
+        tournament_id: Uuid,
+        expected_version: u64,
+        status: &str,
+        committed: bool,
+    ) {
+        let (Some(backend), Some(lock)) = (&self.state_backend, lock) else {
+            return;
+        };
+        if committed {
+            if let Err(error) = backend.commit(lock, expected_version, status).await {
+                tracing::warn!(
+                    %tournament_id,
+                    %error,
+                    "distributed tournament state commit failed"
+                );
+            }
+        }
+        if let Err(error) = backend.release(lock).await {
+            tracing::warn!(%tournament_id, %error, "distributed tournament lock release failed");
+        }
+    }
+
     /// Update tournament status
     pub async fn update_tournament_status(
         &self,
         tournament_id: Uuid,
         new_status: TournamentStatus,
     ) -> Result<Tournament, ApiError> {
-        let tournament = sqlx::query_as!(
+        if new_status == TournamentStatus::Cancelled {
+            return self.cancel_tournament(tournament_id).await;
+        }
+
+        let current_tournament = self.get_tournament_by_id(tournament_id).await?;
+        let old_status = current_tournament.status;
+
+        if old_status == new_status {
+            return Ok(current_tournament);
+        }
+
+        // FSM validation: Draft -> RegistrationOpen -> InProgress -> Completed
+        // (Also allowing Upcoming in the flow)
+        let valid_transition = match (old_status, new_status) {
+            (TournamentStatus::Draft, TournamentStatus::RegistrationOpen) => true,
+            (TournamentStatus::Draft, TournamentStatus::Upcoming) => true,
+            (TournamentStatus::Upcoming, TournamentStatus::RegistrationOpen) => true,
+            (TournamentStatus::RegistrationOpen, TournamentStatus::RegistrationClosed) => true,
+            (TournamentStatus::RegistrationOpen, TournamentStatus::InProgress) => true, // Allowed to skip closed
+            (TournamentStatus::RegistrationClosed, TournamentStatus::InProgress) => true,
+            (TournamentStatus::InProgress, TournamentStatus::Completed) => true,
+            _ => false,
+        };
+
+        if !valid_transition {
+            return Err(ApiError::bad_request(&format!(
+                "Invalid status transition from {:?} to {:?}",
+                old_status, new_status
+            )));
+        }
+
+        let state_lock = match self.lock_tournament(tournament_id).await {
+            Ok(lock) => lock,
+            Err(error) => return Err(error),
+        };
+        let expected_version = match self.state_version(tournament_id).await {
+            Ok(version) => version,
+            Err(error) => {
+                self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                    .await;
+                return Err(error);
+            }
+        };
+
+        let mut tx = match self.db_pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                    .await;
+                return Err(ApiError::database_error(error));
+            }
+        };
+
+        // The status predicate closes the race between the read above and this
+        // write: a second instance that already moved the row updates zero rows.
+        let tournament = match sqlx::query_as!(
             Tournament,
             r#"
             UPDATE tournaments
             SET status = $1, updated_at = $2
-            WHERE id = $3
+            WHERE id = $3 AND status = $4
             RETURNING *
             "#,
             new_status as _,
             Utc::now(),
-            tournament_id
+            tournament_id,
+            old_status as _
         )
-        .fetch_one(&self.db_pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| ApiError::database_error(e))?;
+        {
+            Ok(Some(tournament)) => tournament,
+            Ok(None) => {
+                self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                    .await;
+                return Err(ApiError::conflict(
+                    "Tournament status was updated concurrently",
+                ));
+            }
+            Err(error) => {
+                self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                    .await;
+                return Err(ApiError::database_error(error));
+            }
+        };
+
+        // Audit log
+        let details = serde_json::json!({
+            "old_status": old_status,
+            "new_status": new_status,
+        });
+        match sqlx::query!(
+            r#"
+            INSERT INTO audit_logs (action, resource_type, resource_id, details)
+            VALUES ($1, $2, $3, $4)
+            "#,
+            "STATUS_CHANGE",
+            "tournament",
+            tournament_id,
+            details as _
+        )
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                    .await;
+                return Err(ApiError::database_error(error));
+            }
+        };
+
+        if let Err(error) = tx.commit().await {
+            self.finish_tournament_lock(state_lock.as_ref(), tournament_id, 0, "", false)
+                .await;
+            return Err(ApiError::database_error(error));
+        }
+        self.finish_tournament_lock(
+            state_lock.as_ref(),
+            tournament_id,
+            expected_version,
+            &new_status.to_string(),
+            true,
+        )
+        .await;
 
         // Handle status-specific logic
         match new_status {
@@ -470,7 +1002,6 @@ impl TournamentService {
         }
 
         // Publish status change event
-        let old_status = self.get_tournament_by_id(tournament_id).await?.status;
         self.publish_tournament_event(serde_json::json!({
             "type": "status_changed",
             "tournament_id": tournament_id,
@@ -481,6 +1012,7 @@ impl TournamentService {
 
         Ok(tournament)
     }
+
 
     // Private helper methods
 
@@ -658,7 +1190,7 @@ impl TournamentService {
         // Check user's ArenaX token balance
         let wallet = self.get_user_wallet(user_id).await?;
 
-        if wallet.balance_arenax_tokens < tournament.entry_fee {
+        if wallet.balance_arenax_tokens.unwrap_or(0) < tournament.entry_fee {
             return Err(ApiError::bad_request("Insufficient ArenaX token balance"));
         }
 
@@ -935,7 +1467,50 @@ impl TournamentService {
     async fn start_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
         let seeding = crate::orchestrator::SeedingEngine::new(self.db_pool.clone());
         seeding.seed_and_generate_bracket(tournament_id).await?;
+        self.spawn_tournament_start_notifications(tournament_id);
         Ok(())
+    }
+
+    /// Tells every active participant the tournament has started (#1682).
+    /// Runs in the background so the status change isn't held up by push
+    /// delivery; sends fan out concurrently, capped at `FAN_OUT_CONCURRENCY`.
+    fn spawn_tournament_start_notifications(&self, tournament_id: Uuid) {
+        use crate::service::notification_service::{fan_out_notifications, FAN_OUT_CONCURRENCY};
+
+        let pool = self.db_pool.clone();
+        let push = self
+            .push_service
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::service::PushNotificationService::new(None)));
+        tokio::spawn(async move {
+            let players: Vec<Uuid> = match sqlx::query_scalar(
+                "SELECT user_id FROM tournament_participants WHERE tournament_id = $1 AND status = $2",
+            )
+            .bind(tournament_id)
+            .bind(ParticipantStatus::Active)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(players) => players,
+                Err(error) => {
+                    tracing::error!(%tournament_id, %error, "could not load players for start notifications");
+                    return;
+                }
+            };
+
+            fan_out_notifications("tournament_started", players, FAN_OUT_CONCURRENCY, move |user_id| {
+                let (pool, push) = (pool.clone(), push.clone());
+                async move {
+                    let mut data = HashMap::new();
+                    data.insert("type".to_string(), "tournament_started".to_string());
+                    data.insert("tournament_id".to_string(), tournament_id.to_string());
+                    push.notify_user(&pool, user_id, "Tournament started", "Your tournament has started.", data)
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await;
+        });
     }
 
     async fn complete_tournament(&self, tournament_id: Uuid) -> Result<(), ApiError> {
@@ -1030,7 +1605,7 @@ impl TournamentService {
             let matches_in_round = if round_num == 1 {
                 participant_count / 2
             } else {
-                (participant_count / (2_i32.pow(round_num as u32))) as usize
+                (participant_count as u32 / 2_u32.pow(round_num as u32)) as usize
             };
 
             for match_num in 1..=matches_in_round {
@@ -1239,6 +1814,42 @@ impl TournamentService {
         Ok(())
     }
 
+    /// `INSERT INTO transactions` with a specific unique reference for idempotency.
+    pub async fn create_transaction_with_reference(
+        &self,
+        user_id: Uuid,
+        transaction_type: TransactionType,
+        amount: i64,
+        currency: String,
+        reference: String,
+        description: String,
+    ) -> Result<(), ApiError> {
+        sqlx::query!(
+            r#"
+            INSERT INTO transactions (
+                id, user_id, transaction_type, amount, currency, status, reference, description, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            )
+            "#,
+            Uuid::new_v4(),
+            user_id,
+            transaction_type as _,
+            amount,
+            currency,
+            TransactionStatus::Completed as _,
+            reference,
+            description,
+            Utc::now(),
+            Utc::now()
+        )
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        Ok(())
+    }
+
     /// Create a real Stellar prize-pool account.
     ///
     /// Steps:
@@ -1369,6 +1980,579 @@ impl TournamentService {
                 // For Swiss, rank by points and tiebreakers
                 self.calculate_swiss_rankings(tournament_id, participants)
                     .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Trigger prize distribution for a completed tournament.
+    ///
+    /// Exposed as `pub` so the HTTP handler can call it directly.
+    /// The internal logic writes prize amounts to the DB first and then
+    /// attempts on-chain transfer via the Soroban prize contract.
+    pub async fn trigger_prize_distribution(&self, tournament_id: Uuid) -> Result<(), ApiError> {
+        // Validate tournament exists and is in a distributable state
+        let tournament = self.get_tournament_by_id(tournament_id).await?;
+        if tournament.status != TournamentStatus::Completed {
+            return Err(ApiError::bad_request(
+                "Tournament must be completed before distributing prizes",
+            ));
+        }
+        self.distribute_prizes(tournament_id).await
+    }
+
+    /// Process idempotent entry fee refunds for all paid registrants of a cancelled tournament.
+    ///
+    /// Generates a summary report detailing each registrant's refund status.
+    pub async fn process_tournament_refunds(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<TournamentRefundSummaryReport, ApiError> {
+        let tournament = self.get_tournament_by_id(tournament_id).await?;
+
+        let participants = sqlx::query_as!(
+            TournamentParticipant,
+            "SELECT * FROM tournament_participants WHERE tournament_id = $1 AND entry_fee_paid = true",
+            tournament_id,
+        )
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        let mut items = Vec::new();
+        let mut refunded_count = 0;
+        let mut skipped_count = 0;
+        let mut failed_count = 0;
+
+        for participant in &participants {
+            let refund_ref = format!("refund:{}:{}", tournament_id, participant.user_id);
+
+            // Idempotency check: see if a completed refund with this reference already exists
+            let existing_tx = sqlx::query!(
+                "SELECT id FROM transactions WHERE reference = $1 AND status = 'completed'",
+                refund_ref
+            )
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| ApiError::database_error(e))?;
+
+            if existing_tx.is_some() {
+                items.push(RefundReportItem {
+                    user_id: participant.user_id,
+                    amount: tournament.entry_fee,
+                    currency: tournament.entry_fee_currency.clone(),
+                    status: RefundStatus::AlreadyRefunded,
+                    reference: refund_ref,
+                    error: None,
+                });
+                skipped_count += 1;
+                continue;
+            }
+
+            // Refund via original payment method
+            let refund_result: Result<(), ApiError> = match tournament.entry_fee_currency.as_str() {
+                "ARENAX_TOKEN" => {
+                    sqlx::query!(
+                        "UPDATE wallets SET balance_arenax_tokens = balance_arenax_tokens + $1 WHERE user_id = $2",
+                        tournament.entry_fee,
+                        participant.user_id,
+                    )
+                    .execute(&self.db_pool)
+                    .await
+                    .map_err(|e| ApiError::database_error(e))
+                    .map(|_| ())
+                }
+                _ => {
+                    sqlx::query!(
+                        "UPDATE wallets SET balance_ngn = balance_ngn + $1 WHERE user_id = $2",
+                        tournament.entry_fee,
+                        participant.user_id,
+                    )
+                    .execute(&self.db_pool)
+                    .await
+                    .map_err(|e| ApiError::database_error(e))
+                    .map(|_| ())
+                }
+            };
+
+            match refund_result {
+                Ok(_) => {
+                    if let Err(tx_err) = self
+                        .create_transaction_with_reference(
+                            participant.user_id,
+                            TransactionType::Refund,
+                            tournament.entry_fee,
+                            tournament.entry_fee_currency.clone(),
+                            refund_ref.clone(),
+                            format!("Refund for cancelled tournament: {}", tournament.name),
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            user_id = %participant.user_id,
+                            error = %tx_err,
+                            "Failed to write refund transaction record"
+                        );
+                        items.push(RefundReportItem {
+                            user_id: participant.user_id,
+                            amount: tournament.entry_fee,
+                            currency: tournament.entry_fee_currency.clone(),
+                            status: RefundStatus::Failed,
+                            reference: refund_ref,
+                            error: Some(tx_err.to_string()),
+                        });
+                        failed_count += 1;
+                    } else {
+                        items.push(RefundReportItem {
+                            user_id: participant.user_id,
+                            amount: tournament.entry_fee,
+                            currency: tournament.entry_fee_currency.clone(),
+                            status: RefundStatus::Success,
+                            reference: refund_ref,
+                            error: None,
+                        });
+                        refunded_count += 1;
+                    }
+                }
+                Err(err) => {
+                    items.push(RefundReportItem {
+                        user_id: participant.user_id,
+                        amount: tournament.entry_fee,
+                        currency: tournament.entry_fee_currency.clone(),
+                        status: RefundStatus::Failed,
+                        reference: refund_ref,
+                        error: Some(err.to_string()),
+                    });
+                    failed_count += 1;
+                }
+            }
+        }
+
+        let report = TournamentRefundSummaryReport {
+            tournament_id,
+            total_registrants: participants.len(),
+            paid_registrants: participants.len(),
+            refunded_count,
+            skipped_count,
+            failed_count,
+            items,
+            generated_at: Utc::now(),
+        };
+
+        Ok(report)
+    }
+
+    /// Cancel a tournament and trigger refund job for all participants.
+    ///
+    /// Sets status to `Cancelled`, enqueues a refund job in the job queue,
+    /// issues idempotent entry fee refunds via original payment methods,
+    /// and generates a summary report.
+    pub async fn cancel_tournament(&self, tournament_id: Uuid) -> Result<Tournament, ApiError> {
+        let tournament = self.get_tournament_by_id(tournament_id).await?;
+
+        // Only non-terminal statuses can be cancelled (before InProgress)
+        if matches!(
+            tournament.status,
+            TournamentStatus::InProgress | TournamentStatus::Completed | TournamentStatus::Cancelled
+        ) {
+            return Err(ApiError::bad_request(
+                "Cannot cancel a tournament that is already in progress, completed, or cancelled",
+            ));
+        }
+
+        // Update tournament status
+        let updated = sqlx::query_as!(
+            Tournament,
+            r#"UPDATE tournaments SET status = $1, updated_at = $2 WHERE id = $3 RETURNING *"#,
+            TournamentStatus::Cancelled as _,
+            Utc::now(),
+            tournament_id,
+        )
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        // Enqueue background refund job for all paid registrants
+        let job_payload = serde_json::json!({
+            "tournament_id": tournament_id,
+            "tournament_name": tournament.name,
+            "entry_fee": tournament.entry_fee,
+            "currency": tournament.entry_fee_currency,
+            "action": "refund_entry_fees"
+        });
+        let job = self.job_queue.enqueue("tournament_refund", job_payload).await?;
+
+        // Process entry fee refunds idempotently and generate summary report
+        let report = self.process_tournament_refunds(tournament_id).await?;
+        let report_value = serde_json::to_value(&report).unwrap_or_default();
+
+        // Mark job as done with the generated summary report
+        let _ = self.job_queue.mark_done(job.id, report_value.clone()).await;
+
+        // Audit log with summary report details
+        let details = serde_json::json!({
+            "old_status": tournament.status,
+            "new_status": TournamentStatus::Cancelled,
+            "refund_job_id": job.id,
+            "refund_summary": report_value,
+        });
+        sqlx::query!(
+            r#"
+            INSERT INTO audit_logs (action, resource_type, resource_id, details)
+            VALUES ($1, $2, $3, $4)
+            "#,
+            "STATUS_CHANGE",
+            "tournament",
+            tournament_id,
+            details as _
+        )
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        tracing::info!(
+            tournament_id = %tournament_id,
+            refund_job_id = %job.id,
+            refunded = report.refunded_count,
+            skipped = report.skipped_count,
+            failed = report.failed_count,
+            "Tournament cancelled, refund job processed, and summary report generated"
+        );
+
+        Ok(updated)
+    }
+
+    /// Advance the tournament bracket to the next round.
+    ///
+    /// Transitions the tournament to `InProgress` (generating the initial
+    /// bracket if not already done) and marks the current pending round as
+    /// `InProgress`.
+    // ── Bracket write serialization (#1719) ─────────────────────────────────
+
+    /// Take `bracket:{tournament_id}:write_lock`. A concurrent writer gets
+    /// 409 `BRACKET_LOCKED` with a `retryAfterMs` hint.
+    async fn acquire_bracket_write_lock(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<Option<crate::service::distributed_tournament_state::BracketLock>, ApiError> {
+        use crate::service::distributed_tournament_state::BracketLockError;
+        let Some(backend) = &self.state_backend else {
+            return Ok(None);
+        };
+        match backend.acquire_bracket_lock(tournament_id).await {
+            Ok(lock) => Ok(Some(lock)),
+            Err(BracketLockError::Locked { retry_after_ms }) => {
+                Err(ApiError::BracketLocked { retry_after_ms })
+            }
+            Err(BracketLockError::Redis(message)) => Err(ApiError::RedisError(message)),
+        }
+    }
+
+    /// Release the bracket lock. Called on every path, success or error; a
+    /// failed release is only logged since the TTL frees the lock anyway.
+    async fn release_bracket_write_lock(
+        &self,
+        lock: Option<crate::service::distributed_tournament_state::BracketLock>,
+    ) {
+        let (Some(backend), Some(lock)) = (&self.state_backend, lock) else {
+            return;
+        };
+        if let Err(error) = backend.release_bracket_lock(&lock).await {
+            tracing::warn!(tournament_id = %lock.tournament_id, ?error, "bracket lock release failed");
+        }
+    }
+
+    /// Run a bracket mutation under the optimistic-lock guard: the bracket
+    /// version read before the write must still be current afterwards,
+    /// which catches writers that bypassed the Redis lock.
+    async fn versioned_bracket_write<F>(&self, tournament_id: Uuid, write: F) -> Result<(), ApiError>
+    where
+        F: std::future::Future<Output = Result<(), ApiError>>,
+    {
+        sqlx::query(
+            "INSERT INTO tournament_brackets (tournament_id) VALUES ($1) ON CONFLICT (tournament_id) DO NOTHING",
+        )
+        .bind(tournament_id)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        let version: i64 = sqlx::query_scalar(
+            "SELECT version FROM tournament_brackets WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        write.await?;
+
+        let bumped = sqlx::query(
+            "UPDATE tournament_brackets SET version = version + 1, updated_at = NOW() WHERE tournament_id = $1 AND version = $2",
+        )
+        .bind(tournament_id)
+        .bind(version)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        if bumped.rows_affected() == 0 {
+            tracing::error!(%tournament_id, expected_version = version, "concurrent bracket write detected");
+            return Err(ApiError::conflict(
+                "Tournament bracket was modified concurrently; reload and retry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Advance the bracket, serialized by the distributed bracket write lock.
+    pub async fn advance_bracket(&self, tournament_id: Uuid) -> Result<(), ApiError> {
+        let lock = self.acquire_bracket_write_lock(tournament_id).await?;
+        let result = self
+            .versioned_bracket_write(tournament_id, self.advance_bracket_unlocked(tournament_id))
+            .await;
+        self.release_bracket_write_lock(lock).await;
+        result
+    }
+
+    // ── Automated match scheduling (#1720) ──────────────────────────────────
+
+    /// Schedule the playable matches of `round_id` one interval apart,
+    /// starting one interval from now. Byes are not given a slot and matches
+    /// an admin has overridden keep their time. Returns the number of
+    /// playable matches in the round. Tournaments without
+    /// `auto_schedule_interval_minutes` are left for manual scheduling.
+    async fn auto_schedule_round(&self, tournament_id: Uuid, round_id: Uuid) -> Result<usize, ApiError> {
+        let interval: Option<i32> = sqlx::query_scalar(
+            "SELECT auto_schedule_interval_minutes FROM tournament_schedule_config WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?
+        .flatten();
+
+        let rows = sqlx::query(
+            r#"
+            SELECT m.id, m.player1_id, m.player2_id, o.scheduled_time AS override_time
+            FROM tournament_matches m
+            LEFT JOIN tournament_match_schedule_overrides o ON o.match_id = m.id
+            WHERE m.round_id = $1 AND m.player2_id IS NOT NULL
+            ORDER BY m.match_number ASC
+            "#,
+        )
+        .bind(round_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+
+        let Some(interval) = interval.filter(|m| *m > 0) else {
+            return Ok(rows.len());
+        };
+        let step = chrono::Duration::minutes(interval as i64);
+        let mut slot = Utc::now() + step;
+
+        for row in &rows {
+            let match_id: Uuid = row.get("id");
+            let player1: Uuid = row.get("player1_id");
+            let player2: Option<Uuid> = row.get("player2_id");
+            let override_time: Option<DateTime<Utc>> = row.get("override_time");
+            let time = if let Some(t) = override_time {
+                t
+            } else {
+                sqlx::query("UPDATE tournament_matches SET scheduled_time = $1, updated_at = NOW() WHERE id = $2")
+                    .bind(slot)
+                    .bind(match_id)
+                    .execute(&self.db_pool)
+                    .await
+                    .map_err(ApiError::database_error)?;
+                let t = slot;
+                slot += step;
+                t
+            };
+
+            for player in std::iter::once(player1).chain(player2) {
+                self.notify_match_slot(tournament_id, match_id, player, time).await;
+            }
+        }
+
+        tracing::info!(%tournament_id, %round_id, interval_minutes = interval, matches = rows.len(), "auto-scheduled round");
+        Ok(rows.len())
+    }
+
+    async fn notify_match_slot(&self, tournament_id: Uuid, match_id: Uuid, user_id: Uuid, time: DateTime<Utc>) {
+        let fallback;
+        let push = match &self.push_service {
+            Some(push) => push.as_ref(),
+            None => {
+                fallback = crate::service::PushNotificationService::new(None);
+                &fallback
+            }
+        };
+        let mut data = HashMap::new();
+        data.insert("type".to_string(), "tournament_match_scheduled".to_string());
+        data.insert("tournament_id".to_string(), tournament_id.to_string());
+        data.insert("match_id".to_string(), match_id.to_string());
+        data.insert("scheduled_time".to_string(), time.to_rfc3339());
+        let body = format!("Your next tournament match starts at {}", time.format("%Y-%m-%d %H:%M UTC"));
+        if let Err(error) = push
+            .notify_user(&self.db_pool, user_id, "Match scheduled", &body, data)
+            .await
+        {
+            tracing::warn!(%user_id, %match_id, %error, "match slot notification failed");
+        }
+    }
+
+    /// Set or clear (`None`) the auto-scheduling interval for a tournament.
+    pub async fn set_auto_schedule_interval(
+        &self,
+        tournament_id: Uuid,
+        interval_minutes: Option<i32>,
+    ) -> Result<(), ApiError> {
+        if matches!(interval_minutes, Some(m) if m <= 0) {
+            return Err(ApiError::bad_request("auto_schedule_interval_minutes must be positive"));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO tournament_schedule_config (tournament_id, auto_schedule_interval_minutes)
+            VALUES ($1, $2)
+            ON CONFLICT (tournament_id) DO UPDATE
+            SET auto_schedule_interval_minutes = EXCLUDED.auto_schedule_interval_minutes,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(tournament_id)
+        .bind(interval_minutes)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        Ok(())
+    }
+
+    /// Admin override of an auto-scheduled match time. The override is
+    /// recorded so later auto-scheduling keeps this time; auto-scheduling
+    /// itself stays enabled.
+    pub async fn override_match_schedule(
+        &self,
+        match_id: Uuid,
+        scheduled_time: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
+        let updated = sqlx::query(
+            "UPDATE tournament_matches SET scheduled_time = $1, updated_at = NOW() WHERE id = $2",
+        )
+        .bind(scheduled_time)
+        .bind(match_id)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::not_found("Tournament match not found"));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO tournament_match_schedule_overrides (match_id, scheduled_time)
+            VALUES ($1, $2)
+            ON CONFLICT (match_id) DO UPDATE
+            SET scheduled_time = EXCLUDED.scheduled_time, overridden_at = NOW()
+            "#,
+        )
+        .bind(match_id)
+        .bind(scheduled_time)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::database_error)?;
+        Ok(())
+    }
+
+    async fn advance_bracket_unlocked(&self, tournament_id: Uuid) -> Result<(), ApiError> {
+        let tournament = self.get_tournament_by_id(tournament_id).await?;
+
+        match tournament.status {
+            TournamentStatus::RegistrationClosed | TournamentStatus::Upcoming => {
+                // First advancement: set to InProgress and generate bracket
+                sqlx::query!(
+                    r#"UPDATE tournaments SET status = $1, updated_at = $2 WHERE id = $3"#,
+                    TournamentStatus::InProgress as _,
+                    Utc::now(),
+                    tournament_id,
+                )
+                .execute(&self.db_pool)
+                .await
+                .map_err(|e| ApiError::database_error(e))?;
+
+                self.start_tournament(tournament_id).await?;
+            }
+            TournamentStatus::InProgress => {
+                // Subsequent advancements: complete the current round and
+                // start the next pending one
+                sqlx::query!(
+                    r#"
+                    UPDATE tournament_rounds
+                    SET status = $1, completed_at = $2
+                    WHERE tournament_id = $3 AND status = $4
+                    "#,
+                    RoundStatus::Completed as _,
+                    Utc::now(),
+                    tournament_id,
+                    RoundStatus::InProgress as _,
+                )
+                .execute(&self.db_pool)
+                .await
+                .map_err(|e| ApiError::database_error(e))?;
+
+                loop {
+                    let advanced = sqlx::query!(
+                        r#"
+                        UPDATE tournament_rounds
+                        SET status = $1, started_at = $2
+                        WHERE id = (
+                            SELECT id FROM tournament_rounds
+                            WHERE tournament_id = $3 AND status = $4
+                            ORDER BY round_number ASC
+                            LIMIT 1
+                        )
+                        RETURNING id
+                        "#,
+                        RoundStatus::InProgress as _,
+                        Utc::now(),
+                        tournament_id,
+                        RoundStatus::Pending as _,
+                    )
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| ApiError::database_error(e))?;
+
+                    let Some(round) = advanced else {
+                        // No pending rounds left — complete the tournament
+                        self.update_tournament_status(
+                            tournament_id,
+                            TournamentStatus::Completed,
+                        )
+                        .await?;
+                        tracing::info!(tournament_id = %tournament_id, "Tournament completed after final round");
+                        break;
+                    };
+
+                    // Auto-schedule the new round; a round of only byes has
+                    // nothing to play, so complete it and move to the next.
+                    let playable = self.auto_schedule_round(tournament_id, round.id).await?;
+                    if playable > 0 {
+                        break;
+                    }
+                    sqlx::query("UPDATE tournament_rounds SET status = $1, completed_at = $2 WHERE id = $3")
+                        .bind(RoundStatus::Completed)
+                        .bind(Utc::now())
+                        .bind(round.id)
+                        .execute(&self.db_pool)
+                        .await
+                        .map_err(ApiError::database_error)?;
+                    tracing::info!(%tournament_id, round_id = %round.id, "skipped bye-only round");
+                }
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Tournament must be in RegistrationClosed, Upcoming, or InProgress state to advance the bracket",
+                ));
             }
         }
 
@@ -1913,7 +3097,6 @@ impl TournamentService {
                 "#,
                 tournament_id,
                 participant.user_id,
-                participant.user_id,
                 MatchStatus::Completed as _
             )
             .fetch_one(&self.db_pool)
@@ -2085,12 +3268,25 @@ impl TournamentService {
                     .map(|m| BracketMatch {
                         match_id: m.id,
                         match_number: m.match_number,
-                        player1_id: m.player1_id,
-                        player2_id: m.player2_id,
+                        player1: TournamentPlayerInfo {
+                            user_id: m.player1_id,
+                            username: "Player 1".to_string(),
+                            display_name: None,
+                            final_rank: None,
+                        },
+                        player2: TournamentPlayerInfo {
+                            user_id: m.player2_id.unwrap_or_default(),
+                            username: "Player 2".to_string(),
+                            display_name: None,
+                            final_rank: None,
+                        },
                         winner_id: m.winner_id,
                         player1_score: m.player1_score,
                         player2_score: m.player2_score,
                         status: m.status.parse().unwrap_or(MatchStatus::Pending),
+                        scheduled_time: None,
+                        started_at: None,
+                        completed_at: None,
                     })
                     .collect(),
             });
@@ -2112,22 +3308,6 @@ impl TournamentService {
         Ok(user.username)
     }
 
-    /// Get tournament analytics dashboard data (Issue #291)
-    /// Get tournament leaderboard (Issue #286)
-    pub async fn get_tournament_leaderboard(
-        &self,
-        tournament_id: Uuid,
-    ) -> Result<Vec<TournamentLeaderboardEntry>, ApiError> {
-        // Query participants, sorted by final_rank (if completed) or by registered_at
-        let participants = sqlx::query!(
-            r#"
-            SELECT tp.user_id, u.username, tp.final_rank, tp.prize_amount
-            FROM tournament_participants tp
-            JOIN users u ON tp.user_id = u.id
-            WHERE tp.tournament_id = $1
-            ORDER BY tp.final_rank ASC NULLS LAST, tp.registered_at ASC
-            "#,
-            tournament_id
     /// Get comprehensive tournament statistics
     pub async fn get_tournament_statistics(
         &self,
@@ -2172,15 +3352,7 @@ impl TournamentService {
         let prize_pool = sqlx::query!("SELECT total_amount, currency FROM prize_pools WHERE tournament_id = $1", tournament_id)
             .fetch_optional(&self.db_pool)
             .await
-            .map_err(|e| ApiError::database_error(e))?
-            .unwrap_or_else(|| {
-                sqlx::query!("SELECT 0 as total_amount, 'USD' as currency")
-                    .fetch_one(&self.db_pool)
-                    .await
-                    .map_err(|e| ApiError::database_error(e))
-                    .ok()
-                    .unwrap_or(sqlx::query!("SELECT 0 as total_amount, 'USD' as currency").fetch_one(&self.db_pool).await.unwrap())
-            });
+            .map_err(|e| ApiError::database_error(e))?;
 
         // Calculate registration completion rate
         let registration_completion_rate = if tournament.max_participants > 0 {
@@ -2220,26 +3392,6 @@ impl TournamentService {
             registration_completion_rate,
             completion_rate,
         })
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentStatisticsResponse {
-        pub tournament_id: Uuid,
-        pub tournament_name: String,
-        pub game: String,
-        pub status: TournamentStatus,
-        pub participant_count: i32,
-        pub total_matches: i64,
-        pub completed_matches: i64,
-        pub pending_matches: i64,
-        pub in_progress_matches: i64,
-        pub disputed_matches: i64,
-        pub prize_pool_amount: i64,
-        pub prize_pool_currency: String,
-        pub round_count: i64,
-        pub current_round: i32,
-        pub registration_completion_rate: i32,
-        pub completion_rate: i32,
     }
 
     /// Get tournament leaderboard with ELO ratings and performance metrics
@@ -2329,27 +3481,6 @@ impl TournamentService {
             .count
             .unwrap_or(0);
 
-            leaderboard.push(TournamentLeaderboardEntry {
-                user_id: p.user_id,
-                username: p.username,
-                final_rank: p.final_rank,
-                prize_amount: p.prize_amount,
-                points: (wins * 10) as i32, // Example point system
-            });
-        }
-
-        Ok(leaderboard)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TournamentLeaderboardEntry {
-    pub user_id: Uuid,
-    pub username: String,
-    pub final_rank: Option<i32>,
-    pub prize_amount: Option<i64>,
-    pub points: i32,
-}
         // Convert to response format
         let mut leaderboard_entries = Vec::new();
         for row in participants {
@@ -2387,57 +3518,11 @@ pub struct TournamentLeaderboardEntry {
         })
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentLeaderboardResponse {
-        pub tournament_id: Uuid,
-        pub entries: Vec<TournamentLeaderboardEntry>,
-        pub total: i64,
-        pub page: i32,
-        pub per_page: i32,
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentLeaderboardEntry {
-        pub participant_id: Uuid,
-        pub user_id: Uuid,
-        pub username: String,
-        pub display_name: Option<String>,
-        pub elo_rating: i32,
-        pub final_rank: Option<i32>,
-        pub wins: i64,
-        pub losses: i64,
-        pub draws: i64,
-        pub total_matches: i64,
-        pub win_rate_pct: i32,
-        pub prize_amount: Option<i64>,
-        pub prize_currency: Option<String>,
-        pub participant_status: ParticipantStatus,
-    }
-
     /// Get comprehensive tournament analytics for dashboard visualization
     pub async fn get_tournament_analytics(
         &self,
         tournament_id: Uuid,
     ) -> Result<TournamentAnalyticsResponse, ApiError> {
-        let total_participants = self.get_participant_count(tournament_id).await?;
-        
-        let matches_stats = sqlx::query!(
-            r#"
-            SELECT 
-                COUNT(*) as total_matches,
-                SUM(CASE WHEN status = $2 THEN 1 ELSE 0 END) as matches_completed
-            FROM tournament_matches
-            WHERE tournament_id = $1
-            "#,
-            tournament_id,
-            MatchStatus::Completed as _
-        )
-        .fetch_one(&self.db_pool)
-        .await
-        .map_err(|e| ApiError::database_error(e))?;
-
-        let prize_pool = sqlx::query!(
-            "SELECT total_amount FROM prize_pools WHERE tournament_id = $1",
         // Get basic tournament info
         let tournament = self.get_tournament_by_id(tournament_id).await?;
 
@@ -2445,7 +3530,8 @@ pub struct TournamentLeaderboardEntry {
         let participant_count = self.get_participant_count(tournament_id).await?;
 
         // Get match statistics by round
-        let round_stats = sqlx::query!("SELECT 
+        let round_stats = sqlx::query!(
+            r#"SELECT 
             tr.round_number,
             tr.round_type,
             COUNT(tm.id) as total_matches,
@@ -2458,7 +3544,7 @@ pub struct TournamentLeaderboardEntry {
             LEFT JOIN tournament_matches tm ON tr.id = tm.round_id AND tr.tournament_id = $1
             WHERE tr.tournament_id = $1
             GROUP BY tr.round_number, tr.round_type
-            ORDER BY tr.round_number",
+            ORDER BY tr.round_number"#,
             tournament_id
         )
         .fetch_all(&self.db_pool)
@@ -2466,7 +3552,8 @@ pub struct TournamentLeaderboardEntry {
         .map_err(|e| ApiError::database_error(e))?;
 
         // Get prize pool distribution
-        let prize_distribution = sqlx::query!("SELECT 
+        let prize_distribution = sqlx::query!(
+            r#"SELECT 
             pp.total_amount as prize_pool_amount,
             pp.currency as prize_pool_currency,
             pp.distribution_percentages as distribution_percentages_json,
@@ -2474,57 +3561,33 @@ pub struct TournamentLeaderboardEntry {
             FROM prize_pools pp
             LEFT JOIN tournament_participants tp ON pp.tournament_id = tp.tournament_id AND tp.prize_amount IS NOT NULL
             WHERE pp.tournament_id = $1
-            GROUP BY pp.total_amount, pp.currency, pp.distribution_percentages",
+            GROUP BY pp.total_amount, pp.currency, pp.distribution_percentages"#,
             tournament_id
         )
         .fetch_optional(&self.db_pool)
         .await
-        .map_err(|e| ApiError::database_error(e))?
-        .map(|p| p.total_amount)
-        .unwrap_or(0);
-
-        Ok(TournamentAnalyticsResponse {
-            total_participants,
-            total_matches: matches_stats.total_matches.unwrap_or(0) as i32,
-            matches_completed: matches_stats.matches_completed.unwrap_or(0) as i32,
-            current_prize_pool: prize_pool,
-        })
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TournamentAnalyticsResponse {
-    pub total_participants: i32,
-    pub total_matches: i32,
-    pub matches_completed: i32,
-    pub current_prize_pool: i64,
-}
-        .unwrap_or_else(|| {
-            sqlx::query!("SELECT 0 as prize_pool_amount, 'USD' as prize_pool_currency, '[]' as distribution_percentages_json, 0 as distributed_amount")
-                .fetch_one(&self.db_pool)
-                .await
-                .map_err(|e| ApiError::database_error(e))
-                .ok()
-                .unwrap_or(sqlx::query!("SELECT 0 as prize_pool_amount, 'USD' as prize_pool_currency, '[]' as distribution_percentages_json, 0 as distributed_amount").fetch_one(&self.db_pool).await.unwrap())
-        });
+        .map_err(|e| ApiError::database_error(e))?;
 
         // Get registration timeline
-        let registration_timeline = sqlx::query!("SELECT 
+        let registration_timeline = sqlx::query!(
+            r#"SELECT 
             COUNT(*) as total_registrations,
             MIN(tp.registered_at) as first_registration,
             MAX(tp.registered_at) as last_registration,
             COUNT(CASE WHEN tp.entry_fee_paid THEN 1 END) as paid_registrations,
-            COUNT(CASE WHEN tp.status = 'active' THEN 1 END) as active_participants
+            COUNT(CASE WHEN tp.status = $2 THEN 1 END) as active_participants
             FROM tournament_participants tp
-            WHERE tp.tournament_id = $1",
-            tournament_id
+            WHERE tp.tournament_id = $1"#,
+            tournament_id,
+            ParticipantStatus::Active as i32
         )
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| ApiError::database_error(e))?;
 
         // Get participant skill level distribution
-        let skill_distribution = sqlx::query!("SELECT 
+        let skill_distribution = sqlx::query!(
+            r#"SELECT 
             COUNT(*) as total_participants,
             AVG(ue.current_rating) as avg_elo,
             MIN(ue.current_rating) as min_elo,
@@ -2532,29 +3595,24 @@ pub struct TournamentAnalyticsResponse {
             STDDEV(ue.current_rating) as elo_stddev
             FROM tournament_participants tp
             LEFT JOIN user_elo ue ON tp.user_id = ue.user_id AND ue.game = $1
-            WHERE tp.tournament_id = $2",
+            WHERE tp.tournament_id = $2"#,
             tournament.game,
             tournament_id
         )
         .fetch_one(&self.db_pool)
         .await
-        .map_err(|e| ApiError::database_error(e))?
-        .unwrap_or_else(|| {
-            sqlx::query!("SELECT 0 as total_participants, 0 as avg_elo, 0 as min_elo, 0 as max_elo, 0 as elo_stddev")
-                .fetch_one(&self.db_pool)
-                .await
-                .map_err(|e| ApiError::database_error(e))
-                .ok()
-                .unwrap_or(sqlx::query!("SELECT 0 as total_participants, 0 as avg_elo, 0 as min_elo, 0 as max_elo, 0 as elo_stddev").fetch_one(&self.db_pool).await.unwrap())
-        });
+        .map_err(|e| ApiError::database_error(e))?;
 
         // Convert JSON distribution percentages
-        let distribution_percentages: Vec<f64> = if let Some(ref json_str) = prize_distribution.distribution_percentages_json {
-            serde_json::from_str(json_str)
-                .map_err(|e| ApiError::internal_error(format!("Invalid distribution percentages JSON: {}", e)))?
-        } else {
-            vec![]
-        };
+        let distribution_percentages: Vec<f64> = prize_distribution
+            .as_ref()
+            .and_then(|p| p.distribution_percentages_json.as_ref())
+            .and_then(|json_str| serde_json::from_str(json_str).ok())
+            .unwrap_or_default();
+
+        let prize_pool_amount = prize_distribution.as_ref().map(|p| p.prize_pool_amount).unwrap_or(0);
+        let prize_pool_currency = prize_distribution.as_ref().and_then(|p| p.prize_pool_currency.clone()).unwrap_or_else(|| "USD".to_string());
+        let distributed_amount = prize_distribution.as_ref().and_then(|p| p.distributed_amount).unwrap_or(0);
 
         Ok(TournamentAnalyticsResponse {
             tournament_id,
@@ -2583,10 +3641,10 @@ pub struct TournamentAnalyticsResponse {
                 })
                 .collect(),
             prize_pool: TournamentPrizePool {
-                total_amount: prize_distribution.prize_pool_amount.unwrap_or(0),
-                currency: prize_distribution.prize_pool_currency.unwrap_or("USD".to_string()),
+                total_amount: prize_pool_amount,
+                currency: prize_pool_currency,
                 distribution_percentages,
-                distributed_amount: prize_distribution.distributed_amount.unwrap_or(0),
+                distributed_amount,
             },
             skill_level_distribution: TournamentSkillDistribution {
                 total_participants: skill_distribution.total_participants.unwrap_or(0),
@@ -2597,107 +3655,6 @@ pub struct TournamentAnalyticsResponse {
             },
         })
     }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentAnalyticsResponse {
-        pub tournament_id: Uuid,
-        pub tournament_name: String,
-        pub game: String,
-        pub status: TournamentStatus,
-        pub participant_count: i32,
-        pub registration_timeline: TournamentRegistrationTimeline,
-        pub round_statistics: Vec<TournamentRoundStatistics>,
-        pub prize_pool: TournamentPrizePool,
-        pub skill_level_distribution: TournamentSkillDistribution,
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentRegistrationTimeline {
-        pub total_registrations: i64,
-        pub first_registration: Option<DateTime<Utc>>,
-        pub last_registration: Option<DateTime<Utc>>,
-        pub paid_registrations: i64,
-        pub active_participants: i64,
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentRoundStatistics {
-        pub round_number: i32,
-        pub round_type: String,
-        pub total_matches: i64,
-        pub completed_matches: i64,
-        pub pending_matches: i64,
-        pub in_progress_matches: i64,
-        pub disputed_matches: i64,
-        pub avg_duration_secs: f64,
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentPrizePool {
-        pub total_amount: i64,
-        pub currency: String,
-        pub distribution_percentages: Vec<f64>,
-        pub distributed_amount: i64,
-    }
-
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct TournamentSkillDistribution {
-        pub total_participants: i64,
-        pub average_elo: i32,
-        pub min_elo: i32,
-        pub max_elo: i32,
-        pub elo_stddev: i32,
-    }
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TournamentBracketResponse {
-    pub tournament_id: Uuid,
-    pub rounds: Vec<BracketRound>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BracketRound {
-    pub round_id: Uuid,
-    pub round_number: i32,
-    pub round_type: RoundType,
-    pub status: RoundStatus,
-    pub matches: Vec<BracketMatch>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BracketMatch {
-    pub match_id: Uuid,
-    pub match_number: i32,
-    pub player1_id: Uuid,
-    pub player2_id: Option<Uuid>,
-    pub winner_id: Option<Uuid>,
-    pub player1_score: Option<i32>,
-    pub player2_score: Option<i32>,
-    pub status: MatchStatus,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TournamentPlayerInfo {
-    pub user_id: Uuid,
-    pub username: String,
-    pub display_name: Option<String>,
-    pub final_rank: Option<i32>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BracketMatch {
-    pub match_id: Uuid,
-    pub match_number: i32,
-    pub player1: TournamentPlayerInfo,
-    pub player2: TournamentPlayerInfo,
-    pub winner_id: Option<Uuid>,
-    pub player1_score: Option<i32>,
-    pub player2_score: Option<i32>,
-    pub status: MatchStatus,
-    pub scheduled_time: Option<DateTime<Utc>>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-}
 
     /// Get enhanced tournament bracket with detailed match information
     pub async fn get_enhanced_tournament_bracket(
@@ -2811,4 +3768,536 @@ pub struct BracketMatch {
             rounds: bracket_rounds,
         })
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Financial reporting
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// Total prize pool for a tournament and how much of it has been awarded
+    /// to winners vs. actually confirmed paid on-chain.
+    pub async fn get_tournament_prize_pool_summary(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<TournamentPrizePoolSummary, ApiError> {
+        let (total_amount, currency) = sqlx::query_as::<_, (i64, String)>(
+            "SELECT total_amount, currency FROM prize_pools WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?
+        .ok_or_else(|| ApiError::not_found("Prize pool not found"))?;
+
+        let (distributed_amount, paid_amount, winner_count) = sqlx::query_as::<_, (i64, i64, i64)>(
+            r#"
+            SELECT
+                COALESCE(SUM(prize_amount), 0) as distributed_amount,
+                COALESCE(SUM(prize_amount) FILTER (WHERE prize_tx_hash IS NOT NULL), 0) as paid_amount,
+                COUNT(*) FILTER (WHERE prize_amount IS NOT NULL) as winner_count
+            FROM tournament_participants
+            WHERE tournament_id = $1
+            "#,
+        )
+        .bind(tournament_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        Ok(TournamentPrizePoolSummary {
+            tournament_id,
+            currency,
+            total_amount,
+            distributed_amount,
+            paid_amount,
+            pending_amount: distributed_amount - paid_amount,
+            remaining_amount: total_amount - distributed_amount,
+            winner_count,
+        })
+    }
+
+    /// Entry-fee revenue collected for a tournament vs. how much of it was
+    /// funded into the prize pool.
+    pub async fn get_tournament_revenue_breakdown(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<TournamentRevenueBreakdown, ApiError> {
+        let (entry_fee, entry_fee_currency) = sqlx::query_as::<_, (i64, String)>(
+            "SELECT entry_fee, entry_fee_currency FROM tournaments WHERE id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?
+        .ok_or_else(|| ApiError::not_found("Tournament not found"))?;
+
+        let (total_participants, paid_participants) = sqlx::query_as::<_, (i64, i64)>(
+            r#"
+            SELECT
+                COUNT(*) as total_participants,
+                COUNT(*) FILTER (WHERE entry_fee_paid) as paid_participants
+            FROM tournament_participants
+            WHERE tournament_id = $1
+            "#,
+        )
+        .bind(tournament_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        // The prize pool row is always created alongside the tournament (see
+        // `create_prize_pool`), but this stays a soft lookup so a revenue
+        // report can never fail solely because that join is missing.
+        let prize_pool_funded = sqlx::query_as::<_, (i64,)>(
+            "SELECT total_amount FROM prize_pools WHERE tournament_id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?
+        .map(|(amount,)| amount)
+        .unwrap_or(0);
+
+        let gross_entry_fee_revenue = paid_participants * entry_fee;
+
+        Ok(TournamentRevenueBreakdown {
+            tournament_id,
+            entry_fee,
+            entry_fee_currency,
+            total_participants,
+            paid_participants,
+            unpaid_participants: total_participants - paid_participants,
+            gross_entry_fee_revenue,
+            prize_pool_funded,
+            platform_revenue: gross_entry_fee_revenue - prize_pool_funded,
+        })
+    }
+
+    /// Per-winner prize distribution tracking for a tournament: what was
+    /// awarded, whether it was paid out on-chain, and any failures recorded
+    /// in `prize_distribution_failures`.
+    pub async fn get_prize_distribution_tracking(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<Vec<PrizeDistributionEntry>, ApiError> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                Option<i32>,
+                i64,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<i32>,
+            ),
+        >(
+            r#"
+            SELECT
+                tp.user_id, u.username, tp.final_rank, tp.prize_amount, tp.prize_currency,
+                tp.prize_tx_hash, pdf.reason, pdf.retry_count
+            FROM tournament_participants tp
+            JOIN users u ON tp.user_id = u.id
+            LEFT JOIN prize_distribution_failures pdf
+                ON pdf.tournament_id = tp.tournament_id AND pdf.user_id = tp.user_id
+            WHERE tp.tournament_id = $1 AND tp.prize_amount IS NOT NULL
+            ORDER BY tp.final_rank ASC NULLS LAST
+            "#,
+        )
+        .bind(tournament_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    user_id,
+                    username,
+                    final_rank,
+                    prize_amount,
+                    prize_currency,
+                    prize_tx_hash,
+                    failure_reason,
+                    retry_count,
+                )| {
+                    let status = if prize_tx_hash.is_some() {
+                        PrizeDistributionStatus::Paid
+                    } else if failure_reason.is_some() {
+                        PrizeDistributionStatus::Failed
+                    } else {
+                        PrizeDistributionStatus::Pending
+                    };
+
+                    PrizeDistributionEntry {
+                        user_id,
+                        username,
+                        final_rank: final_rank.unwrap_or(0),
+                        prize_amount,
+                        prize_currency: prize_currency.unwrap_or_else(|| "UNKNOWN".to_string()),
+                        status,
+                        prize_tx_hash,
+                        failure_reason,
+                        retry_count,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Full financial report for a single tournament: prize pool summary,
+    /// entry-fee revenue breakdown, and per-winner distribution tracking.
+    pub async fn get_tournament_financial_report(
+        &self,
+        tournament_id: Uuid,
+    ) -> Result<TournamentFinancialReport, ApiError> {
+        let tournament_name = sqlx::query_as::<_, (String,)>(
+            "SELECT name FROM tournaments WHERE id = $1",
+        )
+        .bind(tournament_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?
+        .map(|(name,)| name)
+        .ok_or_else(|| ApiError::not_found("Tournament not found"))?;
+
+        let prize_pool = self.get_tournament_prize_pool_summary(tournament_id).await?;
+        let revenue = self.get_tournament_revenue_breakdown(tournament_id).await?;
+        let prize_distribution = self.get_prize_distribution_tracking(tournament_id).await?;
+
+        Ok(TournamentFinancialReport {
+            tournament_id,
+            tournament_name,
+            generated_at: Utc::now(),
+            prize_pool,
+            revenue,
+            prize_distribution,
+        })
+    }
+
+    /// Tax report of aggregated tournament winnings per payee for a given
+    /// calendar year and currency, flagging payees who cross
+    /// `reporting_threshold` (the standard 1099 threshold is 60000, i.e.
+    /// $600.00 in cents) as needing a 1099.
+    ///
+    /// This aggregates winnings already recorded in `tournament_participants`;
+    /// it does not collect or validate TIN/SSN or mailing address, so treat
+    /// `requires_1099` as a worklist for finance to cross-reference against
+    /// KYC records before filing.
+    pub async fn get_tax_report(
+        &self,
+        tax_year: i32,
+        currency: &str,
+        reporting_threshold: i64,
+    ) -> Result<TaxReport, ApiError> {
+        let year_start = Utc
+            .with_ymd_and_hms(tax_year, 1, 1, 0, 0, 0)
+            .single()
+            .ok_or_else(|| ApiError::bad_request("invalid tax_year"))?;
+        let year_end = Utc
+            .with_ymd_and_hms(tax_year + 1, 1, 1, 0, 0, 0)
+            .single()
+            .ok_or_else(|| ApiError::bad_request("invalid tax_year"))?;
+
+        let rows = sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>, i64, i64)>(
+            r#"
+            SELECT
+                tp.user_id,
+                u.username,
+                u.email,
+                u.display_name,
+                SUM(tp.prize_amount) as total_winnings,
+                COUNT(DISTINCT tp.tournament_id) as tournaments_won
+            FROM tournament_participants tp
+            JOIN users u ON tp.user_id = u.id
+            WHERE tp.prize_amount IS NOT NULL
+              AND tp.prize_currency = $1
+              AND tp.updated_at >= $2 AND tp.updated_at < $3
+            GROUP BY tp.user_id, u.username, u.email, u.display_name
+            ORDER BY total_winnings DESC
+            "#,
+        )
+        .bind(currency)
+        .bind(year_start)
+        .bind(year_end)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        let entries: Vec<TaxReportEntry> = rows
+            .into_iter()
+            .map(
+                |(user_id, username, email, display_name, total_winnings, tournaments_won)| {
+                    TaxReportEntry {
+                        user_id,
+                        username,
+                        email,
+                        display_name,
+                        tax_year,
+                        total_winnings,
+                        currency: currency.to_string(),
+                        tournaments_won,
+                        requires_1099: total_winnings >= reporting_threshold,
+                    }
+                },
+            )
+            .collect();
+
+        let total_reportable_winnings = entries
+            .iter()
+            .filter(|e| e.requires_1099)
+            .map(|e| e.total_winnings)
+            .sum();
+        let payees_requiring_1099 = entries.iter().filter(|e| e.requires_1099).count() as i64;
+
+        Ok(TaxReport {
+            tax_year,
+            currency: currency.to_string(),
+            reporting_threshold,
+            entries,
+            total_reportable_winnings,
+            payees_requiring_1099,
+        })
+    }
+
+    /// Month-by-month entry-fee revenue and prize payouts over a date range,
+    /// for a single currency.
+    pub async fn get_monthly_revenue_report(
+        &self,
+        currency: &str,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
+    ) -> Result<MonthlyRevenueReport, ApiError> {
+        if start_date > end_date {
+            return Err(ApiError::bad_request("start_date must be before end_date"));
+        }
+
+        let revenue_rows = sqlx::query_as::<_, (NaiveDate, i64, i64)>(
+            r#"
+            SELECT
+                date_trunc('month', tp.registered_at)::date as month,
+                COUNT(DISTINCT tp.tournament_id) as tournaments_count,
+                SUM(t.entry_fee) as revenue
+            FROM tournament_participants tp
+            JOIN tournaments t ON tp.tournament_id = t.id
+            WHERE tp.entry_fee_paid = TRUE
+              AND t.entry_fee_currency = $1
+              AND tp.registered_at >= $2 AND tp.registered_at < $3
+            GROUP BY month
+            ORDER BY month
+            "#,
+        )
+        .bind(currency)
+        .bind(start_date)
+        .bind(end_date)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        let distributed_rows = sqlx::query_as::<_, (NaiveDate, i64)>(
+            r#"
+            SELECT
+                date_trunc('month', tp.updated_at)::date as month,
+                SUM(tp.prize_amount) as distributed
+            FROM tournament_participants tp
+            WHERE tp.prize_amount IS NOT NULL
+              AND tp.prize_currency = $1
+              AND tp.updated_at >= $2 AND tp.updated_at < $3
+            GROUP BY month
+            ORDER BY month
+            "#,
+        )
+        .bind(currency)
+        .bind(start_date)
+        .bind(end_date)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| ApiError::database_error(e))?;
+
+        let mut by_month: BTreeMap<NaiveDate, MonthlyRevenueEntry> = BTreeMap::new();
+
+        for (month, tournaments_count, revenue) in revenue_rows {
+            let entry = by_month.entry(month).or_insert_with(|| MonthlyRevenueEntry {
+                month,
+                tournaments_count: 0,
+                total_entry_fee_revenue: 0,
+                total_prize_distributed: 0,
+                net_revenue: 0,
+            });
+            entry.tournaments_count = tournaments_count;
+            entry.total_entry_fee_revenue = revenue;
+        }
+
+        for (month, distributed) in distributed_rows {
+            let entry = by_month.entry(month).or_insert_with(|| MonthlyRevenueEntry {
+                month,
+                tournaments_count: 0,
+                total_entry_fee_revenue: 0,
+                total_prize_distributed: 0,
+                net_revenue: 0,
+            });
+            entry.total_prize_distributed = distributed;
+        }
+
+        let months: Vec<MonthlyRevenueEntry> = by_month
+            .into_values()
+            .map(|mut entry| {
+                entry.net_revenue = entry.total_entry_fee_revenue - entry.total_prize_distributed;
+                entry
+            })
+            .collect();
+
+        let total_entry_fee_revenue = months.iter().map(|m| m.total_entry_fee_revenue).sum();
+        let total_prize_distributed = months.iter().map(|m| m.total_prize_distributed).sum();
+
+        Ok(MonthlyRevenueReport {
+            currency: currency.to_string(),
+            start_date,
+            end_date,
+            months,
+            total_entry_fee_revenue,
+            total_prize_distributed,
+        })
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Response DTOs
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentStatisticsResponse {
+    pub tournament_id: Uuid,
+    pub tournament_name: String,
+    pub game: String,
+    pub status: TournamentStatus,
+    pub participant_count: i32,
+    pub total_matches: i64,
+    pub completed_matches: i64,
+    pub pending_matches: i64,
+    pub in_progress_matches: i64,
+    pub disputed_matches: i64,
+    pub prize_pool_amount: i64,
+    pub prize_pool_currency: String,
+    pub round_count: i64,
+    pub current_round: i32,
+    pub registration_completion_rate: i32,
+    pub completion_rate: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentLeaderboardResponse {
+    pub tournament_id: Uuid,
+    pub entries: Vec<TournamentLeaderboardEntry>,
+    pub total: i64,
+    pub page: i32,
+    pub per_page: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentLeaderboardEntry {
+    pub participant_id: Uuid,
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub elo_rating: i32,
+    pub final_rank: Option<i32>,
+    pub wins: i64,
+    pub losses: i64,
+    pub draws: i64,
+    pub total_matches: i64,
+    pub win_rate_pct: i32,
+    pub prize_amount: Option<i64>,
+    pub prize_currency: Option<String>,
+    pub participant_status: ParticipantStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentAnalyticsResponse {
+    pub tournament_id: Uuid,
+    pub tournament_name: String,
+    pub game: String,
+    pub status: TournamentStatus,
+    pub participant_count: i32,
+    pub registration_timeline: TournamentRegistrationTimeline,
+    pub round_statistics: Vec<TournamentRoundStatistics>,
+    pub prize_pool: TournamentPrizePool,
+    pub skill_level_distribution: TournamentSkillDistribution,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentRegistrationTimeline {
+    pub total_registrations: i64,
+    pub first_registration: Option<DateTime<Utc>>,
+    pub last_registration: Option<DateTime<Utc>>,
+    pub paid_registrations: i64,
+    pub active_participants: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentRoundStatistics {
+    pub round_number: i32,
+    pub round_type: String,
+    pub total_matches: i64,
+    pub completed_matches: i64,
+    pub pending_matches: i64,
+    pub in_progress_matches: i64,
+    pub disputed_matches: i64,
+    pub avg_duration_secs: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentPrizePool {
+    pub total_amount: i64,
+    pub currency: String,
+    pub distribution_percentages: Vec<f64>,
+    pub distributed_amount: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentSkillDistribution {
+    pub total_participants: i64,
+    pub average_elo: i32,
+    pub min_elo: i32,
+    pub max_elo: i32,
+    pub elo_stddev: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentBracketResponse {
+    pub tournament_id: Uuid,
+    pub rounds: Vec<BracketRound>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BracketRound {
+    pub round_id: Uuid,
+    pub round_number: i32,
+    pub round_type: RoundType,
+    pub status: RoundStatus,
+    pub matches: Vec<BracketMatch>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TournamentPlayerInfo {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub final_rank: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BracketMatch {
+    pub match_id: Uuid,
+    pub match_number: i32,
+    pub player1: TournamentPlayerInfo,
+    pub player2: TournamentPlayerInfo,
+    pub winner_id: Option<Uuid>,
+    pub player1_score: Option<i32>,
+    pub player2_score: Option<i32>,
+    pub status: MatchStatus,
+    pub scheduled_time: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
 }

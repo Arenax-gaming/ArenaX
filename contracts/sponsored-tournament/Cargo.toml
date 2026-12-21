@@ -1,0 +1,18 @@
+[package]
+name = "sponsored-tournament"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk.workspace = true
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+composable-example = { path = "../composable-example" }
+tournament-hooks-noop = { path = "../tournament-hooks-noop" }

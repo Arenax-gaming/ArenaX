@@ -17,6 +17,45 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - arenax-network
+
+  # PgBouncer Connection Pooler
+  pgbouncer:
+    image: pgbouncer/pgbouncer:latest
+    environment:
+      DATABASES_HOST: postgres
+      DATABASES_PORT: 5432
+      DATABASES_DBNAME: arenax
+      DATABASES_USER: arenax
+      DATABASES_PASSWORD: arenax
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 100
+      DEFAULT_POOL_SIZE: 25
+      MIN_POOL_SIZE: 5
+      RESERVE_POOL_SIZE: 10
+      RESERVE_POOL_TIMEOUT: 3
+      SERVER_LIFETIME: 3600
+      SERVER_IDLE_TIMEOUT: 600
+      QUERY_TIMEOUT: 300
+      SERVER_CONNECT_TIMEOUT: 15
+      SERVER_LOGIN_RETRY: 2
+      MAX_DB_CONNECTIONS: 50
+    ports:
+      - "6432:6432"
+    volumes:
+      - ./server/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./server/users.txt:/etc/pgbouncer/users.txt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -p 6432 -U arenax"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - arenax-network
 
   # Redis Cache
   redis:
@@ -30,6 +69,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - arenax-network
 
   # MinIO Object Storage
   minio:
@@ -48,6 +89,85 @@ services:
       interval: 30s
       timeout: 20s
       retries: 3
+    networks:
+      - arenax-network
+
+  # RabbitMQ Message Queue
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: arenax
+      RABBITMQ_DEFAULT_PASS: arenax
+      RABBITMQ_DEFAULT_VHOST: arenax
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - arenax-network
+
+  # Zookeeper (Kafka dependency)
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - arenax-network
+
+  # Apache Kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_RETENTION_BYTES: 1073741824
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - arenax-network
+
+  # Kafka UI (development convenience)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: arenax-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - arenax-network
 
   # Backend API
   backend:
@@ -57,23 +177,41 @@ services:
     ports:
       - "8080:8080"
     environment:
-      DATABASE_URL: postgres://arenax:arenax@postgres:5432/arenax
+      DATABASE_URL: postgres://arenax:arenax@pgbouncer:6432/arenax
+      DATABASE_DIRECT_URL: postgres://arenax:arenax@postgres:5432/arenax
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: minio
       S3_SECRET_KEY: arenax_secret_key
       JWT_SECRET: dev-secret-key
       STELLAR_NETWORK_URL: https://horizon-testnet.stellar.org
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_CLIENT_ID: arenax-server
+      PGBOUNCER_ENABLED: "true"
+      RABBITMQ_URL: amqp://arenax:arenax@rabbitmq:5672/arenax
     depends_on:
-      postgres:
+      pgbouncer:
         condition: service_healthy
       redis:
         condition: service_healthy
       minio:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      # Readiness probe: routing decisions use /api/health/ready (issue #1079).
+      # The endpoint returns 200 for healthy/degraded and 503 only when the
+      # backend cannot serve traffic (e.g. Postgres is unreachable).
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/health/ready >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
     volumes:
       - ./backend:/app
       - cargo_cache:/usr/local/cargo/registry
+    networks:
+      - arenax-network
 
   # Frontend
   frontend:
@@ -92,9 +230,16 @@ services:
       - /app/node_modules
     depends_on:
       - backend
+    networks:
+      - arenax-network
+
+networks:
+  arenax-network:
+    driver: bridge
 
 volumes:
   postgres_data:
   redis_data:
   minio_data:
+  rabbitmq_data:
   cargo_cache:

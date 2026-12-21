@@ -29,18 +29,13 @@ export const configurePassport = (
     try {
         passportInstance.use(
         'jwt',
-        new JwtStrategy(
+        new (JwtStrategy as any)(
             {
                 jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
                 secretOrKey: authConfig.verificationKey,
                 algorithms: [authConfig.jwtAlgorithm],
-                // 30-second tolerance for clock skew between distributed
-                // services (e.g. Rust backend issuing tokens, Node.js
-                // validating them, or vice-versa).  Without this, even a
-                // 1-second drift causes intermittent 401s for tokens
-                // validated near their expiry boundary.
                 clockTolerance: 30
-            },
+            } as any,
             async (payload: JwtPayload, done: VerifiedCallback) => {
                 try {
                     const prisma = getDatabaseClient();
@@ -50,7 +45,8 @@ export const configurePassport = (
                             id: true,
                             email: true,
                             username: true,
-                            role: true
+                            role: true,
+                            isVerified: true
                         }
                     });
 
@@ -143,6 +139,22 @@ export const restrictTo =
         return next();
     };
 
+export const requireEmailVerified = (
+    req: Request,
+    _res: Response,
+    next: NextFunction
+): void => {
+    if (!req.user) {
+        return next(new HttpError(401, 'Unauthorized'));
+    }
+
+    if (!req.user.isVerified) {
+        return next(new HttpError(403, 'Email verification required'));
+    }
+
+    return next();
+};
+
 // Simple role -> scopes mapping for finer-grained admin permissions
 const roleScopes: Record<string, string[]> = {
     ADMIN: [
@@ -165,8 +177,8 @@ export const restrictToScope = (requiredScope: string) => (req: Request, _res: R
         return next(new HttpError(401, 'Unauthorized'));
     }
 
-    // Admin role gets full access
-    if (req.user.role === 'ADMIN') return next();
+    // Admin roles get full access
+    if (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') return next();
 
     const scopes = roleScopes[req.user.role] || [];
     if (!scopes.includes(requiredScope)) {
@@ -182,8 +194,8 @@ export const restrictToScopes = (requiredScopes: string[], requireAll = false) =
         return next(new HttpError(401, 'Unauthorized'));
     }
 
-    // Admin role gets full access
-    if (req.user.role === 'ADMIN') return next();
+    // Admin roles get full access
+    if (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') return next();
 
     const scopes = roleScopes[req.user.role] || [];
     

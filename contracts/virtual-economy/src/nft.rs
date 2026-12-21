@@ -1,4 +1,9 @@
 // NFT management utilities
+//
+// A reusable calculation library not yet wired into the contract's public
+// entry points in lib.rs.
+#![allow(dead_code)]
+
 use crate::error::VirtualEconomyError;
 use crate::storage::*;
 use soroban_sdk::{Address, BytesN, Env, String, Vec};
@@ -8,7 +13,7 @@ pub struct NFTManager;
 impl NFTManager {
     /// Validate NFT metadata before minting
     pub fn validate_metadata(metadata: &NFTMetadata) -> Result<(), VirtualEconomyError> {
-        if metadata.name.len() == 0 || metadata.name.len() > 100 {
+        if metadata.name.is_empty() || metadata.name.len() > 100 {
             return Err(VirtualEconomyError::InvalidMetadata);
         }
 
@@ -20,7 +25,8 @@ impl NFTManager {
             return Err(VirtualEconomyError::InvalidMetadata);
         }
 
-        if metadata.royalty_bps > 2000 {
+        // Creator royalties are configurable 0-10% (#913).
+        if metadata.royalty_bps > 1000 {
             return Err(VirtualEconomyError::RoyaltyTooHigh);
         }
 
@@ -32,7 +38,7 @@ impl NFTManager {
         let mut score = metadata.rarity * 20; // Base score from rarity level
 
         // Add bonus for number of attributes
-        score += metadata.attributes.len() as u32 * 5;
+        score += metadata.attributes.len() * 5;
 
         // Add bonus for special categories
         let legendary = String::from_str(env, "legendary");
@@ -51,7 +57,7 @@ impl NFTManager {
     }
 
     /// Generate collection statistics
-    pub fn get_collection_stats(env: &Env, collection_name: &String) -> CollectionStats {
+    pub fn get_collection_stats(_env: &Env, _collection_name: &String) -> CollectionStats {
         // This would iterate through all NFTs and calculate stats
         // For now, return placeholder
         CollectionStats {
@@ -138,6 +144,25 @@ impl NFTManager {
             .set(&DataKey::OwnedNFTs(to.clone()), &to_nfts);
 
         Ok(())
+    }
+
+    /// Remove token from an owner's list
+    pub fn remove_from_ownership_list(env: &Env, owner: &Address, token_id: &BytesN<32>) {
+        let owned_nfts: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OwnedNFTs(owner.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+
+        let mut new_owned_nfts: Vec<BytesN<32>> = Vec::new(env);
+        for nft in owned_nfts.iter() {
+            if nft != *token_id {
+                new_owned_nfts.push_back(nft);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::OwnedNFTs(owner.clone()), &new_owned_nfts);
     }
 }
 

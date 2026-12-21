@@ -55,6 +55,13 @@ const dbQueryTotal = getOrCreateCounter({
   labelNames: ['operation', 'table', 'status'],
 });
 
+// Slow query counter — tracks queries exceeding the configurable threshold (#1406)
+const dbSlowQueriesTotal = getOrCreateCounter({
+  name: 'db_slow_queries_total',
+  help: 'Total number of slow database queries that exceeded the threshold',
+  labelNames: ['model', 'operation'],
+});
+
 // Error metrics
 const errorsTotal = getOrCreateCounter({
   name: 'errors_total',
@@ -87,6 +94,17 @@ const cacheMissesTotal = getOrCreateCounter({
   name: 'cache_misses_total',
   help: 'Total number of cache misses',
   labelNames: ['namespace'],
+});
+
+// Redis Cluster metrics (#655)
+const redisClusterNodesTotal = getOrCreateGauge({
+  name: 'redis_cluster_nodes_total',
+  help: 'Number of nodes configured in the Redis Cluster',
+});
+
+const redisClusterNodesReady = getOrCreateGauge({
+  name: 'redis_cluster_nodes_ready',
+  help: 'Number of Redis Cluster nodes currently reachable and ready',
 });
 
 // Compression metrics (issue #477)
@@ -139,6 +157,11 @@ export class MetricsService {
     dbQueryTotal.inc({ operation, table, status });
   }
 
+  // Slow query metrics (#1406)
+  recordSlowQuery(model: string, operation: string) {
+    dbSlowQueriesTotal.inc({ model, operation });
+  }
+
   // Error metrics
   recordError(type: string, severity: 'low' | 'medium' | 'high' | 'critical') {
     errorsTotal.inc({ type, severity });
@@ -151,6 +174,12 @@ export class MetricsService {
 
   recordCacheMiss(namespace: string) {
     cacheMissesTotal.inc({ namespace });
+  }
+
+  // Redis Cluster metrics (#655)
+  setRedisClusterHealth(nodesTotal: number, nodesReady: number) {
+    redisClusterNodesTotal.set(nodesTotal);
+    redisClusterNodesReady.set(nodesReady);
   }
 
   // Compression metrics (issue #477)
@@ -193,6 +222,8 @@ export class MetricsService {
     responseSizeBytes.reset();
     cacheHitsTotal.reset();
     cacheMissesTotal.reset();
+    redisClusterNodesTotal.reset();
+    redisClusterNodesReady.reset();
     logger.info('Metrics reset');
   }
 

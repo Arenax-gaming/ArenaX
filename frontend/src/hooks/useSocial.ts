@@ -1,99 +1,84 @@
 import { useQuery, useMutation } from '@tanstack/react-query'
 import {
-  Friend,
   FriendRequest,
   Message,
   Conversation,
   Party,
+  PartyInvite,
   OnlineStatus,
   FriendsListResponse,
+  SocialUser,
 } from '@/types/social'
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000/api/v1'
+import { API_BASE } from '@/lib/constants'
+import { api } from '@/lib/api'
 
 export const useFriendsList = () => {
   return useQuery({
     queryKey: ['friends'],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/friends`)
-      if (!res.ok) throw new Error('Failed to fetch friends list')
-      const data = await res.json()
-      return data.data as FriendsListResponse
-    },
+    queryFn: () => api.getFriendsList(),
   })
+}
+
+/**
+ * Friends sorted online-first, for use as the drag source panel in the
+ * tournament team-roster builder (issue #1565). Keeps the raw query state
+ * (isLoading / isError) so callers can render loading/empty states.
+ */
+export const useFriendsForRoster = () => {
+  const query = useFriendsList()
+  const friends = query.data?.friends ?? []
+  const sorted = [...friends].sort((a, b) => {
+    const aOnline = a.status === 'online' || a.status === 'in-game' ? 0 : 1
+    const bOnline = b.status === 'online' || b.status === 'in-game' ? 0 : 1
+    if (aOnline !== bOnline) return aOnline - bOnline
+    return a.username.localeCompare(b.username)
+  })
+  return { ...query, friends: sorted }
 }
 
 export const usePendingFriendRequests = () => {
   return useQuery({
     queryKey: ['friendRequests'],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/friends/requests`)
-      if (!res.ok) throw new Error('Failed to fetch friend requests')
-      const data = await res.json()
-      return data.data as FriendRequest[]
-    },
+    queryFn: () => api.getPendingFriendRequests(),
+  })
+}
+
+export const useSuggestedUsers = () => {
+  return useQuery({
+    queryKey: ['suggestedUsers'],
+    queryFn: () => api.getSuggestedUsers(),
   })
 }
 
 export const useAddFriend = () => {
   return useMutation({
-    mutationFn: async (friendId: string) => {
-      const res = await fetch(`${API_BASE}/friends/add`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ friend_id: friendId }),
-      })
-      if (!res.ok) throw new Error('Failed to send friend request')
-      const data = await res.json()
-      return data.data as FriendRequest
-    },
+    mutationFn: (friendId: string) => api.addFriend(friendId),
   })
 }
 
 export const useAcceptFriendRequest = () => {
   return useMutation({
-    mutationFn: async (requestId: string) => {
-      const res = await fetch(`${API_BASE}/friends/requests/accept`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request_id: requestId }),
-      })
-      if (!res.ok) throw new Error('Failed to accept friend request')
-      return res.json()
-    },
+    mutationFn: (requestId: string) => api.acceptFriendRequest(requestId),
   })
 }
 
 export const useSendMessage = () => {
   return useMutation({
-    mutationFn: async ({ toUserId, content }: { toUserId: string; content: string }) => {
-      const res = await fetch(`${API_BASE}/messages/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to_user_id: toUserId, content }),
-      })
-      if (!res.ok) throw new Error('Failed to send message')
-      const data = await res.json()
-      return data.data as Message
-    },
+    mutationFn: ({ toUserId, content }: { toUserId: string; content: string }) =>
+      api.sendMessage(toUserId, content),
   })
 }
 
 export const useConversations = () => {
   return useQuery({
     queryKey: ['conversations'],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/messages/conversations`)
-      if (!res.ok) throw new Error('Failed to fetch conversations')
-      const data = await res.json()
-      return data.data as Conversation[]
-    },
+    queryFn: () => api.getConversations(),
   })
 }
 
 export const useCreateParty = () => {
   return useMutation({
-    mutationFn: async ({
+    mutationFn: ({
       name,
       description,
       maxMembers,
@@ -101,27 +86,80 @@ export const useCreateParty = () => {
       name: string
       description?: string
       maxMembers?: number
-    }) => {
-      const res = await fetch(`${API_BASE}/party/create`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, description, max_members: maxMembers }),
-      })
-      if (!res.ok) throw new Error('Failed to create party')
-      const data = await res.json()
-      return data.data as Party
-    },
+    }) => api.createParty({ name, description, maxMembers }),
   })
 }
 
 export const useOnlineStatus = (userId: string) => {
   return useQuery({
     queryKey: ['onlineStatus', userId],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/status/${userId}`)
-      if (!res.ok) throw new Error('Failed to fetch online status')
-      const data = await res.json()
-      return data.data as OnlineStatus
-    },
+    queryFn: () => api.getOnlineStatus(userId),
+  })
+}
+
+// ─── Party (issue #1102) ─────────────────────────────────────────────────────
+
+export const useMyParty = () => {
+  return useQuery<Party | null>({
+    queryKey: ['myParty'],
+    queryFn: () => api.getMyParty(),
+  })
+}
+
+export const usePartyInvites = () => {
+  return useQuery<PartyInvite[]>({
+    queryKey: ['partyInvites'],
+    queryFn: () => api.getPartyInvites(),
+  })
+}
+
+export const useInviteToParty = () => {
+  return useMutation({
+    mutationFn: ({ partyId, userId }: { partyId: string; userId: string }) =>
+      api.inviteToParty(partyId, userId),
+  })
+}
+
+export const useKickFromParty = () => {
+  return useMutation({
+    mutationFn: ({ partyId, userId }: { partyId: string; userId: string }) =>
+      api.kickFromParty(partyId, userId),
+  })
+}
+
+export const useLeaveParty = () => {
+  return useMutation({
+    mutationFn: (partyId: string) => api.leaveParty(partyId),
+  })
+}
+
+export const useDisbandParty = () => {
+  return useMutation({
+    mutationFn: (partyId: string) => api.disbandParty(partyId),
+  })
+}
+
+export const useSetPartyReady = () => {
+  return useMutation({
+    mutationFn: ({ partyId, isReady }: { partyId: string; isReady: boolean }) =>
+      api.setPartyReady(partyId, isReady),
+  })
+}
+
+export const useTogglePartyVoiceChat = () => {
+  return useMutation({
+    mutationFn: (partyId: string) => api.togglePartyVoiceChat(partyId),
+  })
+}
+
+export const useAcceptPartyInvite = () => {
+  return useMutation({
+    mutationFn: (inviteId: string) => api.acceptPartyInvite(inviteId),
+  })
+}
+
+export const useDeclinePartyInvite = () => {
+  return useMutation({
+    mutationFn: (inviteId: string) => api.declinePartyInvite(inviteId),
   })
 }

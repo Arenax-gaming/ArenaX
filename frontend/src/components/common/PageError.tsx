@@ -4,6 +4,8 @@
  * Used both by Next.js error.tsx boundary files and inline inside
  * client components that catch API errors themselves.
  */
+"use client";
+
 import React from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -25,13 +27,21 @@ interface PageErrorProps {
 }
 
 export function PageError({
-  title = "Something went wrong",
+  title,
   message,
   onRetry,
-  retryLabel = "Try again",
+  retryLabel,
   className,
   retrying = false,
 }: PageErrorProps) {
+  // Intentionally provider-free: error boundaries render outside (or in
+  // place of) the NextIntlClientProvider subtree, so useTranslations() here
+  // throws "No intl context found" and masks the real error. Use plain
+  // English fallbacks matching src/messages/en.json (common.retry); localized
+  // pages pass explicit title/retryLabel.
+  const defaultTitle = "Something went wrong";
+  const defaultRetryLabel = "Retry";
+
   return (
     <div
       className={cn(
@@ -48,7 +58,7 @@ export function PageError({
         />
       </div>
 
-      <h2 className="mb-2 text-xl font-semibold text-foreground">{title}</h2>
+      <h2 className="mb-2 text-xl font-semibold text-foreground">{title || defaultTitle}</h2>
 
       {message && (
         <p className="mb-6 max-w-md text-sm text-muted-foreground">{message}</p>
@@ -63,7 +73,7 @@ export function PageError({
           className="gap-2"
         >
           <RefreshCw className="h-4 w-4" aria-hidden="true" />
-          {retryLabel}
+          {retryLabel || defaultRetryLabel}
         </Button>
       )}
     </div>

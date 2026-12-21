@@ -12,12 +12,15 @@ export type AnalyticsEventName =
   | "page_view"
   | "game_start"
   | "game_end"
+  | "game_mode_selected"
   | "matchmaking_queued"
   | "matchmaking_matched"
   | "matchmaking_cancelled"
   | "tournament_viewed"
   | "tournament_joined"
   | "tournament_left"
+  | "tournament_win_shared"
+  | "sponsor_clicked"
   | "match_score_reported"
   | "match_disputed"
   | "purchase_initiated"
@@ -26,6 +29,8 @@ export type AnalyticsEventName =
   | "wallet_connected"
   | "wallet_deposited"
   | "wallet_withdrawn"
+  | "deposit_completed"
+  | "deposit_initiated_stellar"
   | "auth_signup"
   | "auth_login"
   | "auth_logout"
@@ -33,7 +38,15 @@ export type AnalyticsEventName =
   | "profile_edited"
   | "achievement_unlocked"
   | "ab_test_assigned"
-  | "funnel_step";
+  | "funnel_step"
+  // PWA install funnel (Issue #858)
+  | "pwa_prompt_shown"
+  | "pwa_prompt_dismissed"
+  | "pwa_install_accepted"
+  | "pwa_install_declined"
+  | "pwa_installed"
+  // Match debug overlay latency sampling (Issue #1566)
+  | "match_latency_sample";
 
 export interface SessionProperties {
   sessionId: string;
@@ -56,6 +69,11 @@ export interface PageViewPayload extends BaseEventPayload {
   event: "page_view";
   path: string;
   referrer?: string;
+}
+
+export interface GameModeSelectedPayload extends BaseEventPayload {
+  event: "game_mode_selected";
+  gameMode: string;
 }
 
 export interface GameStartPayload extends BaseEventPayload {
@@ -81,6 +99,14 @@ export interface TournamentPayload extends BaseEventPayload {
   event: "tournament_viewed" | "tournament_joined" | "tournament_left";
   tournamentId: string;
   entryFee?: number;
+}
+
+export interface TournamentWinSharedPayload extends BaseEventPayload {
+  event: "tournament_win_shared";
+  tournamentId: string;
+  /** "twitter" | "discord" | "link" | "native" */
+  platform: string;
+  winnerId?: string;
 }
 
 export interface PurchasePayload extends BaseEventPayload {
@@ -110,10 +136,12 @@ export interface GenericPayload extends BaseEventPayload {
 
 export type AnalyticsPayload =
   | PageViewPayload
+  | GameModeSelectedPayload
   | GameStartPayload
   | GameEndPayload
   | MatchmakingPayload
   | TournamentPayload
+  | TournamentWinSharedPayload
   | PurchasePayload
   | ABTestPayload
   | FunnelStepPayload
@@ -141,3 +169,35 @@ export interface ABAssignment {
   variant: ABVariant;
   assignedAt: number;
 }
+
+export const ALLOWED_EVENT_NAMES: readonly AnalyticsEventName[] = [
+  "page_view",
+  "game_start",
+  "game_end",
+  "game_mode_selected",
+  "matchmaking_queued",
+  "matchmaking_matched",
+  "matchmaking_cancelled",
+  "tournament_viewed",
+  "tournament_joined",
+  "tournament_left",
+  "tournament_win_shared",
+  "sponsor_clicked",
+  "match_score_reported",
+  "match_disputed",
+  "purchase_initiated",
+  "purchase_completed",
+  "purchase_failed",
+  "wallet_connected",
+  "wallet_deposited",
+  "wallet_withdrawn",
+  "auth_signup",
+  "auth_login",
+  "auth_logout",
+  "profile_viewed",
+  "profile_edited",
+  "achievement_unlocked",
+  "ab_test_assigned",
+  "funnel_step",
+  "match_latency_sample",
+] as const;

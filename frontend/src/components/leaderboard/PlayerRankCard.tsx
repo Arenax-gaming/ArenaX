@@ -1,11 +1,14 @@
 "use client";
 
 import React from "react";
-import NextImage from "next/image";
+import { OptimisedImage } from "@/components/atoms/OptimisedImage";
 import { Trophy, TrendingUp, TrendingDown } from "lucide-react";
 import { RankChange } from "./RankChange";
+import { PlayerReputationBadge } from "@/components/profile/ReputationBadge";
 
 interface PlayerRankCardProps {
+  /** Player id, used to fetch the reputation tier badge. */
+  userId?: string;
   username: string;
   avatar?: string;
   currentRank: number;
@@ -29,6 +32,7 @@ export const PlayerRankCard: React.FC<PlayerRankCardProps> = ({
   winRate,
   rankChange,
   isCurrentUser = false,
+  userId,
 }) => {
   const getRankColor = (rank: number) => {
     if (rank <= 10) return "from-yellow-500 to-yellow-600";
@@ -55,7 +59,7 @@ export const PlayerRankCard: React.FC<PlayerRankCardProps> = ({
       <div className="flex items-start justify-between mb-4">
         <div className="flex items-center gap-4">
           {avatar && (
-            <NextImage
+            <OptimisedImage variant="avatar"
               src={avatar}
               alt={username}
               width={64}
@@ -64,7 +68,10 @@ export const PlayerRankCard: React.FC<PlayerRankCardProps> = ({
             />
           )}
           <div>
-            <h3 className="text-xl font-bold text-white">{username}</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-xl font-bold text-white">{username}</h3>
+              <PlayerReputationBadge userId={userId} />
+            </div>
             {isCurrentUser && (
               <span className="text-xs bg-primary/90 text-white px-2 py-1 rounded mt-1 inline-block">
                 Your Rank

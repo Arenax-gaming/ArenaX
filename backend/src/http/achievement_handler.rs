@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use redis::aio::ConnectionManager;
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -35,6 +36,40 @@ pub async fn list_achievements(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct AchievementLeaderboardQuery {
+    pub category: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// GET /api/achievements/leaderboard?category=&cursor=&limit=
+///
+/// Players ranked by total unlocked achievement points, optionally filtered
+/// to one achievement category, cursor-paginated and cached for 5 minutes
+/// (#1716).
+pub async fn get_achievement_leaderboard(
+    pool: web::Data<PgPool>,
+    redis: Option<web::Data<ConnectionManager>>,
+    query: web::Query<AchievementLeaderboardQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let service = AchievementService::new(pool.get_ref().clone());
+    let q = query.into_inner();
+    let page = service
+        .get_achievement_leaderboard(
+            redis.as_ref().map(|r| r.get_ref()),
+            q.category,
+            q.cursor,
+            q.limit,
+        )
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "data": page
+    })))
+}
+
 /// GET /api/v1/achievements/player/:player_id
 pub async fn get_player_achievements(
     pool: web::Data<PgPool>,
@@ -60,7 +95,7 @@ pub async fn update_achievement_progress(
     let service = AchievementService::new(pool.get_ref().clone());
 
     let unlock_event = service
-        .update_progress(*player_id, achievement_id, body.progress)
+        .update_progress(*player_id.get_ref(), achievement_id, body.progress)
         .await?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -92,7 +127,7 @@ pub async fn share_achievement(
 ) -> Result<HttpResponse, ApiError> {
     let service = AchievementService::new(pool.get_ref().clone());
     let (share_url, share_text) = service
-        .generate_share_content(*player_id, *achievement_id)
+        .generate_share_content(*player_id.get_ref(), *achievement_id)
         .await?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -112,7 +147,7 @@ pub async fn check_achievements(
 ) -> Result<HttpResponse, ApiError> {
     let service = AchievementService::new(pool.get_ref().clone());
     let unlocked = service
-        .check_achievements(*player_id, &body.event_type, body.event_data.clone())
+        .check_achievements(*player_id.get_ref(), &body.event_type, body.event_data.clone())
         .await?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({

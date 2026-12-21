@@ -82,6 +82,21 @@ pub struct CommunityPost {
     pub created_at: DateTime<Utc>,
 }
 
+/// One page of the community feed (#1528).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedPage {
+    pub posts: Vec<CommunityPost>,
+    /// Opaque keyset cursor for the next page; `None` on the last page.
+    ///
+    /// Clients must treat it as opaque and hand it back unchanged as `?cursor=`.
+    pub next_cursor: Option<String>,
+    /// Whether more posts exist after this page. Always `true` when
+    /// `next_cursor` is set; the deprecated offset endpoint reports it without
+    /// issuing a cursor.
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineStatus {
     pub user_id: Uuid,
@@ -133,4 +148,22 @@ pub struct FriendsListResponse {
     pub friends: Vec<Friend>,
     pub total_count: i32,
     pub online_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockEntry {
+    pub blocker_id: Uuid,
+    pub blocked_id: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockListResponse {
+    pub blocks: Vec<BlockEntry>,
+    pub total_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockRequest {
+    pub user_id: Uuid,
 }

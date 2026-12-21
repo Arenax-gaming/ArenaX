@@ -30,11 +30,14 @@ export interface GamePreferences {
   controls: KeyBinding[];
 }
 
-// Key binding
+// Key binding presets & options
+export type KeyBindingPresetProfile = "qwerty" | "dvorak" | "moba_gaming";
+
 export interface KeyBinding {
   action: string;
   primaryKey: string;
   secondaryKey?: string;
+  modifier?: "Ctrl" | "Shift" | "Alt" | "None";
 }
 
 // Notification settings
@@ -123,4 +126,14 @@ export interface SettingsExport {
   version: string;
   exportedAt: string;
   settings: Partial<UserSettings>;
+}
+// ─── Linked gaming platform accounts (#1710) ─────────────────────────────────
+
+export type LinkedPlatform = "xbox" | "psn" | "steam";
+
+export interface LinkedAccount {
+  platform: LinkedPlatform;
+  platformUserId: string;
+  username: string;
+  linkedAt: string;
 }

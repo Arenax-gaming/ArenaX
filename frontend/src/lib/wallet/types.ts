@@ -12,7 +12,7 @@ export type TxDirection = "deposit" | "withdraw" | "earning";
 
 export type TxStatus = "pending" | "success" | "failed";
 
-export type TxPhase = "signing" | "submitted" | "confirmed";
+export type TxPhase = "signing" | "submitted" | "confirming" | "confirmed";
 
 export interface WalletSession {
   publicKey: string;
@@ -60,6 +60,8 @@ export interface TxHistoryItem extends TxMeta {
   status: TxStatus;
   phase?: TxPhase;
   hash?: string;
+  reference?: string;
+  provider?: string;
   explorerUrl?: string;
   reason?: string;
   timestamp: string;

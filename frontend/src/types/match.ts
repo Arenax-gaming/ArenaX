@@ -1,4 +1,5 @@
 import type { BracketMatch, ScoreReport } from "./bracket";
+import type { StellarTransactionRecord } from "@/lib/stellarExplorer";
 
 // Match-related types
 export interface Match {
@@ -39,10 +40,19 @@ export interface MatchResult {
 export interface MatchFilters {
   tournamentId?: string;
   playerId?: string;
+  userId?: string;
   status?: MatchStatus;
   gameType?: string;
+  mine?: boolean;
   page?: number;
   limit?: number;
+}
+
+export interface ReportScoreRequest {
+  score: number;
+  opponentScore: number;
+  proofUrl?: string;
+  telemetryData?: Record<string, unknown>;
 }
 
 // Enhanced types for detailed match view
@@ -130,4 +140,74 @@ export interface MatchHubDetails {
   reports: ScoreReport[];
   feed: MatchHubEvent[];
   canDisputeUntil: string;
+  /** Uploaded result screenshots */
+  screenshots?: string[];
+  /** On-chain Stellar records tied to this match (escrow, payouts) */
+  stellarTransactions?: StellarTransactionRecord[];
+  /** Spectator mode configuration */
+  spectatorLimit?: number;
+  replayUrl?: string;
+}
+
+// ─── Spectator Mode Types ──────────────────────────────────────────────────────
+
+/** Which player's perspective the spectator is viewing */
+export type SpectatorPerspective = "player1" | "player2" | "overview";
+
+/** A single spectator chat message */
+export interface SpectatorChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  content: string;
+  createdAt: number;
+  /** True while the message is optimistically rendered before server confirmation */
+  optimistic?: boolean;
+}
+
+/** Live spectator update received over WebSocket */
+export interface SpectatorUpdate {
+  matchId: string;
+  spectatorCount: number;
+  scorePlayer1?: number;
+  scorePlayer2?: number;
+  status?: BracketMatch["status"];
+  winnerId?: string;
+  /** Narrative event text (e.g. "ProGamer99 takes the lead!") */
+  eventMessage?: string;
+  timestamp: number;
+}
+
+/** State of the spectator WebSocket connection */
+export type SpectatorConnectionStatus =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "error";
+
+// ─── Match Invite Deep Links (issue #1562) ─────────────────────────────────
+
+export type MatchInviteStatus =
+  | "pending"
+  | "accepted"
+  | "declined"
+  | "expired"
+  | "invalid";
+
+/** Resolved contents of a `/match/invite/:token` deep link. */
+export interface MatchInvite {
+  token: string;
+  matchId: string;
+  status: MatchInviteStatus;
+  gameType: string;
+  entryFee: number;
+  expiresAt: string;
+  opponent: {
+    id: string;
+    username: string;
+    avatar?: string;
+    elo?: number;
+  };
 }

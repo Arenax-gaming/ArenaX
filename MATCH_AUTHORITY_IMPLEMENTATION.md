@@ -1,4 +1,4 @@
-# Match Authority & State Synchronization Service - Implementation Summary
+# Match Authority & State Synchronization Service - Implementation Summary intricating
 
 ## Overview
 

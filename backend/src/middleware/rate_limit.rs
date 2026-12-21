@@ -25,8 +25,28 @@
 //! | `auth`         | Other `/api/auth/*`         |  30   | 60 s   |
 //! | `game`         | `/api/matchmaking/*`        |  60   | 60 s   |
 //! | `game`         | `/api/matches/*`            |  60   | 60 s   |
-//! | `game`         | `/api/tournaments/*`        |  60   | 60 s   |
+//! | `tournament`   | `/api/tournaments/*`        |  10   | 60 s   |
+//! | `read`         | Any other `GET`             | 100   | 60 s   |
 //! | `default`      | Everything else             | configurable (from env) |
+//!
+//! Every bucket — including the fixed tiers above — can be retuned at deploy
+//! time via the `RATE_LIMIT_OVERRIDES` env var, a comma-separated list of
+//! `bucket=limit:window` pairs, e.g.:
+//!
+//! ```text
+//! RATE_LIMIT_OVERRIDES=auth_strict=3:60,tournament=5:120,default=200:60
+//! ```
+//!
+//! Unknown bucket names are ignored; malformed entries are logged and skipped
+//! so a typo cannot break startup. When unset, the built-in limits apply.
+//!
+//! Requests carrying an `admin` role bypass the limiter entirely.
+//!
+//! Tournament writes are deliberately the tightest game bucket at 10/min:
+//! entering a bracket is a low-frequency action for a real player and a
+//! high-value one to automate, so the limit is set for the human rather than
+//! the client. Reads are separated out at 100/min because a busy lobby polls
+//! constantly and should never be throttled alongside mutations.
 //!
 //! # Identity
 //!
@@ -36,9 +56,16 @@
 //! # Headers
 //!
 //! Every response gets:
-//! - `X-RateLimit-Limit`     — the limit for this bucket
-//! - `X-RateLimit-Remaining` — requests left in the current window
-//! - `X-RateLimit-Reset`     — Unix seconds when the window resets
+//! - `RateLimit-Limit`       — the limit for this bucket
+//! - `RateLimit-Remaining`   — requests left in the current window
+//! - `RateLimit-Reset`       — Unix seconds when the window resets
+//!
+//! These headers are exposed to browser clients through
+//! `Access-Control-Expose-Headers`, so client-side libraries can read them.
+//!
+//! Clients should treat a 429 as a signal to stop making requests until
+//! `Retry-After` has elapsed and use exponential backoff with jitter for
+//! subsequent retries.
 //!
 //! On 429:
 //! - `Retry-After`           — seconds until the window resets
@@ -47,21 +74,21 @@ use std::{
     future::{ready, Ready},
     rc::Rc,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use actix_web::{
     body::EitherBody,
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
     http::header::{HeaderName, HeaderValue},
-    HttpResponse,
+    HttpMessage, HttpResponse,
 };
 use futures_util::future::LocalBoxFuture;
 use redis::aio::ConnectionManager;
 use tracing::warn;
 
 use crate::auth::jwt_service::Claims;
-use crate::config::RateLimitConfig;
+use crate::config::{EndpointLimitOverride, RateLimitConfig};
+use crate::security::rate_limit_abuse;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Bucket definitions
@@ -78,10 +105,18 @@ struct Bucket {
     window_secs: u64,
 }
 
-/// Resolve the bucket for a given request path.
+/// Resolve the bucket for a request.
 ///
-/// Returns the most-specific matching bucket.
-fn resolve_bucket(path: &str, default_limit: u32, default_window: u64) -> Bucket {
+/// Returns the most-specific matching bucket. `method` separates reads from
+/// mutations: a `GET` that matches no specific rule lands in the generous
+/// `read` tier rather than the default one.
+fn resolve_bucket_for(
+    method: &str,
+    path: &str,
+    default_limit: u32,
+    default_window: u64,
+    overrides: &std::collections::HashMap<String, EndpointLimitOverride>,
+) -> Bucket {
     // Auth — strict (login, register, refresh are the highest-risk)
     if path == "/api/auth/login"
         || path == "/api/auth/register"
@@ -111,9 +146,10 @@ fn resolve_bucket(path: &str, default_limit: u32, default_window: u64) -> Bucket
         return Bucket { name: "matches", limit: 60, window_secs: 60 };
     }
 
-    // Tournaments
+    // Tournaments — entering a bracket is low-frequency for a human and
+    // high-value to automate, so this is the tightest game bucket.
     if path.starts_with("/api/tournaments") {
-        return Bucket { name: "tournaments", limit: 60, window_secs: 60 };
+        return Bucket { name: "tournament", limit: 10, window_secs: 60 };
     }
 
     // Staking mutations
@@ -121,8 +157,59 @@ fn resolve_bucket(path: &str, default_limit: u32, default_window: u64) -> Bucket
         return Bucket { name: "staking_mutate", limit: 10, window_secs: 60 };
     }
 
+    // Reads — a busy lobby polls constantly and must not be throttled on the
+    // same budget as mutations.
+    if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+        return Bucket { name: "read", limit: 100, window_secs: 60 };
+    }
+
     // Default — driven by RateLimitConfig from env
-    Bucket { name: "default", limit: default_limit, window_secs: default_window }
+    let bucket =
+        Bucket { name: "default", limit: default_limit, window_secs: default_window };
+    apply_override(bucket, overrides)
+}
+
+/// Replace a bucket's limit/window with the configured override, if any.
+/// Bucket names are matched case-insensitively because the override map is
+/// lowercased at parse time.
+fn apply_override(
+    bucket: Bucket,
+    overrides: &std::collections::HashMap<String, EndpointLimitOverride>,
+) -> Bucket {
+    match overrides.get(bucket.name) {
+        Some(o) => Bucket { name: bucket.name, limit: o.limit, window_secs: o.window_secs },
+        None => bucket,
+    }
+}
+
+/// Path-only resolution, preserved for callers and tests that predate the
+/// method-aware tiers. Treated as a non-GET request.
+fn resolve_bucket(
+    path: &str,
+    default_limit: u32,
+    default_window: u64,
+) -> Bucket {
+    resolve_bucket_for(
+        "POST",
+        path,
+        default_limit,
+        default_window,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// Role that skips the limiter entirely.
+const ADMIN_ROLE: &str = "admin";
+
+/// Does this request carry an admin role?
+///
+/// Admin traffic is operational — dashboards, moderation sweeps, incident
+/// response — and throttling it tends to bite exactly when the platform is
+/// already under stress.
+fn is_admin(claims: Option<&Claims>) -> bool {
+    claims.is_some_and(|c| {
+        c.roles.iter().any(|role| role.eq_ignore_ascii_case(ADMIN_ROLE))
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -181,29 +268,10 @@ async fn sliding_window_check(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IP extraction (mirrors SecurityMiddleware)
+// IP extraction / time helpers — shared with other middleware
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn extract_ip(req: &ServiceRequest) -> String {
-    req.headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            req.connection_info()
-                .realip_remote_addr()
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use super::{extract_ip, now_ms};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Middleware factory
@@ -280,18 +348,62 @@ where
         let default_window = self.config.window;
 
         Box::pin(async move {
+            // Skip rate limiting for whitelisted IPs
+            if req.extensions().get::<super::ip_list::IpWhitelisted>().is_some() {
+                return svc.call(req).await.map(|res| res.map_into_left_body());
+            }
+
             let path = req.path().to_string();
+            let method = req.method().as_str().to_string();
             let now = now_ms();
 
+            // ── Admin bypass ──────────────────────────────────────────────────
+            // Checked before any Redis work: an admin request should not even
+            // cost a round trip, and it must not be blocked when Redis is the
+            // thing that is unwell.
+            let admin = {
+                let extensions = req.extensions();
+                is_admin(extensions.get::<Claims>())
+            };
+            if admin {
+                return Ok(svc.call(req).await?.map_into_left_body());
+            }
+
             // ── Resolve bucket ────────────────────────────────────────────────
-            let bucket = resolve_bucket(&path, default_limit, default_window);
+            let bucket = resolve_bucket_for(
+                &method,
+                &path,
+                default_limit,
+                default_window,
+                &self.config.overrides,
+            );
 
             // ── Resolve identity (user ID > IP) ───────────────────────────────
-            let identity = req
-                .extensions()
-                .get::<Claims>()
-                .map(|c| format!("u:{}", c.sub))
+            let user_id = req.extensions().get::<Claims>().map(|c| c.sub.clone());
+            let identity = user_id
+                .as_ref()
+                .map(|sub| format!("u:{}", sub))
                 .unwrap_or_else(|| format!("ip:{}", extract_ip(&req)));
+
+            // ── Rotating-IP account block check (Issue #1573) ─────────────────
+            // A user already blocked for triggering rate limits from 5+
+            // distinct IPs within 10 minutes is rejected outright, regardless
+            // of this request's own rate-limit status.
+            if let Some(uid) = &user_id {
+                let mut block_conn = (*redis).clone();
+                if rate_limit_abuse::is_user_blocked(&mut block_conn, uid).await {
+                    warn!(
+                        user_id = %uid,
+                        path = %path,
+                        "Blocked account rejected (rate-limit bypass detection)"
+                    );
+                    let resp = HttpResponse::Forbidden().json(serde_json::json!({
+                        "error": "Account temporarily blocked due to suspicious activity",
+                        "code": "ACCOUNT_TEMP_BLOCKED",
+                    }));
+                    return Ok(req.into_response(resp).map_into_right_body());
+                }
+            }
 
             // ── Sliding window check ──────────────────────────────────────────
             let mut conn = (*redis).clone();
@@ -310,6 +422,16 @@ where
                     "Rate limit exceeded"
                 );
 
+                // Rotating-IP bypass detection (Issue #1573): only meaningful
+                // for authenticated requests — unauthenticated hits are
+                // already keyed by IP, so there's no single user identity to
+                // correlate across IPs.
+                if let Some(uid) = &user_id {
+                    let ip = extract_ip(&req);
+                    let mut detect_conn = (*redis).clone();
+                    rate_limit_abuse::record_hit_and_maybe_block(&mut detect_conn, uid, &ip).await;
+                }
+
                 let retry_after = reset_secs.saturating_sub(now / 1_000);
                 let mut response = HttpResponse::TooManyRequests().json(serde_json::json!({
                     "error": format!(
@@ -322,10 +444,15 @@ where
                 }));
 
                 // Rate limit headers on rejection
-                insert_header(&mut response, "X-RateLimit-Limit", limit);
-                insert_header(&mut response, "X-RateLimit-Remaining", 0u32);
-                insert_header(&mut response, "X-RateLimit-Reset", reset_secs);
+                insert_header(&mut response, "RateLimit-Limit", limit);
+                insert_header(&mut response, "RateLimit-Remaining", 0u32);
+                insert_header(&mut response, "RateLimit-Reset", reset_secs);
                 insert_header(&mut response, "Retry-After", retry_after);
+                insert_header(
+                    &mut response,
+                    "Access-Control-Expose-Headers",
+                    "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After",
+                );
 
                 return Ok(req.into_response(response).map_into_right_body());
             }
@@ -335,9 +462,14 @@ where
 
             // Attach informational headers to every allowed response
             let headers = res.headers_mut();
-            try_insert(headers, "X-RateLimit-Limit", limit);
-            try_insert(headers, "X-RateLimit-Remaining", remaining);
-            try_insert(headers, "X-RateLimit-Reset", reset_secs);
+            try_insert(headers, "RateLimit-Limit", limit);
+            try_insert(headers, "RateLimit-Remaining", remaining);
+            try_insert(headers, "RateLimit-Reset", reset_secs);
+            try_insert(
+                headers,
+                "Access-Control-Expose-Headers",
+                "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After",
+            );
 
             Ok(res)
         })
@@ -349,10 +481,8 @@ where
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn insert_header(response: &mut HttpResponse, name: &'static str, value: impl ToString) {
-    if let (Ok(n), Ok(v)) = (
-        HeaderName::from_static(name),
-        HeaderValue::from_str(&value.to_string()),
-    ) {
+    if let Ok(v) = HeaderValue::from_str(&value.to_string()) {
+        let n = HeaderName::from_static(name);
         response.headers_mut().insert(n, v);
     }
 }
@@ -362,10 +492,8 @@ fn try_insert(
     name: &'static str,
     value: impl ToString,
 ) {
-    if let (Ok(n), Ok(v)) = (
-        HeaderName::from_static(name),
-        HeaderValue::from_str(&value.to_string()),
-    ) {
+    if let Ok(v) = HeaderValue::from_str(&value.to_string()) {
+        let n = HeaderName::from_static(name);
         headers.insert(n, v);
     }
 }
@@ -458,5 +586,54 @@ mod tests {
         let limit: u32 = 5;
         let count: u32 = 10;
         assert_eq!(limit.saturating_sub(count), 0);
+    }
+
+    #[test]
+    fn test_override_applies_to_fixed_bucket() {
+        use crate::config::EndpointLimitOverride;
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(
+            "auth_strict".to_string(),
+            EndpointLimitOverride { limit: 3, window_secs: 120 },
+        );
+        let b = resolve_bucket_for("POST", "/api/auth/login", 100, 60, &overrides);
+        assert_eq!(b.name, "auth_strict");
+        assert_eq!(b.limit, 3);
+        assert_eq!(b.window_secs, 120);
+    }
+
+    #[test]
+    fn test_override_applies_to_default_bucket() {
+        use crate::config::EndpointLimitOverride;
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(
+            "default".to_string(),
+            EndpointLimitOverride { limit: 250, window_secs: 30 },
+        );
+        let b = resolve_bucket_for("POST", "/api/health", 100, 60, &overrides);
+        assert_eq!(b.name, "default");
+        assert_eq!(b.limit, 250);
+        assert_eq!(b.window_secs, 30);
+    }
+
+    #[test]
+    fn test_unknown_override_names_are_ignored() {
+        use crate::config::EndpointLimitOverride;
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(
+            "nonexistent".to_string(),
+            EndpointLimitOverride { limit: 1, window_secs: 1 },
+        );
+        let b = resolve_bucket_for("POST", "/api/tournaments", 100, 60, &overrides);
+        assert_eq!(b.name, "tournament");
+        assert_eq!(b.limit, 10);
+    }
+
+    #[test]
+    fn test_no_overrides_keeps_builtin_limits() {
+        let overrides = std::collections::HashMap::new();
+        let b = resolve_bucket_for("POST", "/api/staking/stake", 100, 60, &overrides);
+        assert_eq!(b.name, "staking_mutate");
+        assert_eq!(b.limit, 10);
     }
 }

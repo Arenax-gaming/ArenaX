@@ -1,10 +1,12 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useTranslations } from "next-intl";
 import { MatchDetail, MatchRound, PlayerStats } from "@/types/match";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import { AriaLiveRegion } from "@/components/common/AriaLiveRegion";
 import {
   Trophy,
   TrendingUp,
@@ -19,26 +21,175 @@ import {
   Play,
   ArrowLeft,
   Users,
+  AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useMatchTabStatus } from "@/hooks/useMatchTabStatus";
+import { WinShareCard } from "@/components/match/WinShareCard";
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 interface MatchDetailViewProps {
   match: MatchDetail;
   currentUserId?: string;
   onReportIssue?: () => void;
+  /** True when the current user must act; shown in the browser tab. */
+  isYourTurn?: boolean;
+  /** Unread notification count shown as a favicon badge. */
+  notificationCount?: number;
 }
 
 export function MatchDetailView({
   match,
   currentUserId,
   onReportIssue,
+  isYourTurn,
+  notificationCount,
 }: MatchDetailViewProps) {
-  const isWinner = match.winnerId === currentUserId;
+  const isWinner =
+    match.status === "completed" &&
+    Boolean(currentUserId) &&
+    Boolean(match.winnerId) &&
+    match.winnerId === currentUserId;
   const player1Won = match.winnerId === match.player1Id;
   const player2Won = match.winnerId === match.player2Id;
+  const isDisputed = match.status === "disputed";
+
+  useMatchTabStatus({
+    active: match.status === "pending" || match.status === "in_progress",
+    isYourTurn,
+    notificationCount,
+  });
+
+  const replayUrl = match.replayUrl?.trim() ?? "";
+  const hasReplay = replayUrl.length > 0 && isValidHttpUrl(replayUrl);
+
+  // ARIA live announcements for real-time match changes (#1087). Score
+  // updates are "polite" and debounced/coalesced (a rapid burst of score
+  // ticks announces once, 500ms after the last one); status transitions to
+  // "completed" or "disputed" are "assertive" and announced immediately,
+  // deduplicated so the same transition never announces twice.
+  const t = useTranslations("match");
+  const [politeMessage, setPoliteMessage] = useState("");
+  const [assertiveMessage, setAssertiveMessage] = useState("");
+  const prevSnapshotRef = useRef<{
+    status: string;
+    scorePlayer1?: number;
+    scorePlayer2?: number;
+  } | null>(null);
+  const scoreDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAnnouncedStatusRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const prev = prevSnapshotRef.current;
+    prevSnapshotRef.current = {
+      status: match.status,
+      scorePlayer1: match.scorePlayer1,
+      scorePlayer2: match.scorePlayer2,
+    };
+
+    // Don't announce anything on first mount — only on genuine changes.
+    if (!prev) return;
+
+    const statusChanged = prev.status !== match.status;
+    const scoreChanged =
+      prev.scorePlayer1 !== match.scorePlayer1 || prev.scorePlayer2 !== match.scorePlayer2;
+
+    if (statusChanged && lastAnnouncedStatusRef.current !== match.status) {
+      lastAnnouncedStatusRef.current = match.status;
+
+      if (match.status === "completed") {
+        const winnerName =
+          match.winnerId === match.player1Id
+            ? match.player1Username
+            : match.player2Username;
+        setAssertiveMessage(
+          t("completed", {
+            winner: winnerName,
+            scoreA: match.scorePlayer1 ?? 0,
+            scoreB: match.scorePlayer2 ?? 0,
+          }),
+        );
+      } else if (match.status === "disputed") {
+        setAssertiveMessage(t("disputed"));
+      } else {
+        setAssertiveMessage(t("statusChanged", { status: match.status }));
+      }
+    } else if (scoreChanged) {
+      if (scoreDebounceRef.current) clearTimeout(scoreDebounceRef.current);
+      scoreDebounceRef.current = setTimeout(() => {
+        setPoliteMessage(
+          t("scoreUpdated", {
+            player1: match.player1Username,
+            scoreA: match.scorePlayer1 ?? 0,
+            player2: match.player2Username,
+            scoreB: match.scorePlayer2 ?? 0,
+          }),
+        );
+      }, 500);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [match.status, match.scorePlayer1, match.scorePlayer2]);
+
+  useEffect(() => {
+    return () => {
+      if (scoreDebounceRef.current) clearTimeout(scoreDebounceRef.current);
+    };
+  }, []);
 
   return (
     <div className="space-y-6">
+      <AriaLiveRegion message={politeMessage} ariaLive="polite" />
+      <AriaLiveRegion message={assertiveMessage} ariaLive="assertive" />
+      {isDisputed && (
+        <div className="flex flex-col gap-2 rounded-lg border border-warning/50 bg-warning/10 p-4">
+          <div className="flex items-center gap-2 text-warning font-semibold text-lg">
+            <AlertTriangle className="h-5 w-5" />
+            Under Review
+          </div>
+          <p className="text-sm text-muted-foreground">
+            This match is currently under dispute review. An admin will evaluate
+            both submitted scores and reach a decision.
+          </p>
+          {match.disputeDeadline && (
+            <p className="text-sm flex items-center gap-2 text-muted-foreground">
+              <Calendar className="h-4 w-4" />
+              Dispute deadline:{" "}
+              <span className="font-medium">
+                {new Date(match.disputeDeadline).toLocaleString()}
+              </span>
+            </p>
+          )}
+          <div className="flex items-center gap-4 mt-1">
+            <div className="flex-1 rounded-md border bg-muted/50 p-3 text-center">
+              <p className="text-xs text-muted-foreground mb-1">
+                {match.player1Username}
+              </p>
+              <p className="text-2xl font-bold">{match.scorePlayer1 ?? "—"}</p>
+            </div>
+            <span className="text-muted-foreground font-medium">vs</span>
+            <div className="flex-1 rounded-md border bg-muted/50 p-3 text-center">
+              <p className="text-xs text-muted-foreground mb-1">
+                {match.player2Username}
+              </p>
+              <p className="text-2xl font-bold">{match.scorePlayer2 ?? "—"}</p>
+            </div>
+          </div>
+          <a
+            href="mailto:support@arenax.gg"
+            className="text-sm text-primary underline-offset-4 hover:underline mt-1"
+          >
+            Contact support
+          </a>
+        </div>
+      )}
       <Card>
         <CardHeader>
           <div className="flex items-center justify-between">
@@ -52,15 +203,31 @@ export function MatchDetailView({
               </p>
             </div>
             <div className="flex gap-2">
-              {match.replayUrl && (
+              {isWinner && (
+                <WinShareCard
+                  playerName={
+                    match.winnerId === match.player1Id
+                      ? match.player1Username
+                      : match.player2Username
+                  }
+                  gameName={match.gameType}
+                  tournamentName={match.tournamentName ?? "Tournament"}
+                />
+              )}
+              {hasReplay && (
                 <Button variant="outline" size="sm" asChild>
-                  <Link href={match.replayUrl}>
-                    <Play className="h-4 w-4 mr-2" />
+                  <a
+                    href={replayUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="Watch match replay (opens in new tab)"
+                  >
+                    <Play className="h-4 w-4 mr-2" aria-hidden="true" />
                     Watch Replay
-                  </Link>
+                  </a>
                 </Button>
               )}
-              {match.canDispute && (
+              {match.canDispute && !isDisputed && (
                 <Button variant="outline" size="sm" onClick={onReportIssue}>
                   <Flag className="h-4 w-4 mr-2" />
                   Report Issue

@@ -66,6 +66,15 @@ pub struct MatchDispute {
     pub disputing_player_id: Uuid,
     pub reason: String,
     pub evidence_urls: Option<String>, // JSON array of URLs
+    /// SHA-256 hex digest of the uploaded evidence file, computed server-side
+    /// at upload time (#1081). Returned to the player so they can re-hash
+    /// their local copy and confirm the stored file was never swapped.
+    pub evidence_hash: Option<String>,
+    /// S3 object key the evidence file was stored under, namespaced
+    /// `{user_id}/{match_id}/{hash}.{ext}`.
+    pub evidence_s3_key: Option<String>,
+    /// Content-addressed IPFS CID for tamper-evidence (#1423).
+    pub ipfs_cid: Option<String>,
     pub status: DisputeStatus,
     pub admin_reviewer_id: Option<Uuid>,
     pub admin_notes: Option<String>,
@@ -191,6 +200,13 @@ pub struct ReportScoreRequest {
     pub opponent_score: i32,
     pub proof_url: Option<String>,
     pub telemetry_data: Option<String>,
+    /// Unrounded score as reported by the game integration. When present it is
+    /// rounded with the game type's rule and replaces `score`.
+    #[serde(default)]
+    pub raw_score: Option<f64>,
+    /// Unrounded opponent score; rounded the same way as `raw_score`.
+    #[serde(default)]
+    pub raw_opponent_score: Option<f64>,
 }
 
 /// One attempt to submit a score report, recorded for anti-spam enforcement.
@@ -297,4 +313,88 @@ impl std::str::FromStr for MatchStatus {
             _ => Ok(MatchStatus::Pending),
         }
     }
+}
+
+// ===== Bulk Match Ingestion (Issue #bulk-ingest) =====
+
+/// A single match result submitted as part of a bulk ingestion request.
+///
+/// Each item carries everything needed to record one complete match outcome:
+/// who played, who won, scores, and the game context.  The `game_id` field
+/// drives the game-specific validation rules applied before persistence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkMatchResultItem {
+    /// Caller-assigned ordinal — echoed back in every per-item result so the
+    /// caller can correlate failures without counting array positions.
+    pub index: usize,
+    pub player1_id: Uuid,
+    pub player2_id: Uuid,
+    /// Identifier of the game integration that produced this result.
+    /// Used to select the appropriate validation ruleset (e.g. score-range
+    /// limits, required fields per game).
+    pub game_id: String,
+    pub game_mode: String,
+    pub player1_score: i32,
+    pub player2_score: i32,
+    /// UUID of the winner.  Must be `player1_id` or `player2_id` unless both
+    /// scores are equal, in which case a draw is accepted and this field may
+    /// be `None`.
+    pub winner_id: Option<Uuid>,
+    pub match_type: Option<String>,
+    pub tournament_id: Option<Uuid>,
+    pub round_id: Option<Uuid>,
+    /// Optional proof artifact (screenshot URL, replay link, …).
+    pub proof_url: Option<String>,
+    /// Freeform telemetry blob from the game client (JSON string).
+    pub telemetry_data: Option<String>,
+    /// Unix timestamp (seconds) when the match ended, as reported by the
+    /// game integration.  Stored as `completed_at` on the resulting row.
+    pub completed_at: Option<i64>,
+    /// How long the match lasted in seconds.
+    pub match_duration: Option<i32>,
+}
+
+/// Payload for `POST /api/matches/bulk`.
+///
+/// Accepts 1–500 match results in a single request.  Items that pass
+/// game-specific validation are persisted; items that fail are reported
+/// individually but do not block the valid items.
+#[derive(Debug, Deserialize)]
+pub struct BulkMatchIngestRequest {
+    pub results: Vec<BulkMatchResultItem>,
+}
+
+/// Per-item outcome returned by the bulk endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkMatchItemResult {
+    /// Zero-based position within the original `results` array (or the caller-
+    /// supplied `index` field when present).
+    pub index: usize,
+    /// `"ok"` on success, `"error"` on validation or persistence failure.
+    pub status: BulkItemStatus,
+    /// UUID of the newly-created match row.  `None` when `status` is `"error"`.
+    pub match_id: Option<Uuid>,
+    /// Human-readable explanation of the failure.  `None` when `status` is `"ok"`.
+    pub reason: Option<String>,
+}
+
+/// Discriminant for [`BulkMatchItemResult::status`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BulkItemStatus {
+    Ok,
+    Error,
+}
+
+/// Top-level response body for `POST /api/matches/bulk`.
+#[derive(Debug, Serialize)]
+pub struct BulkMatchIngestResponse {
+    /// Total items submitted.
+    pub total: usize,
+    /// Count of items that were persisted successfully.
+    pub succeeded: usize,
+    /// Count of items that failed validation or persistence.
+    pub failed: usize,
+    /// Per-item results, one entry per input item, in submission order.
+    pub results: Vec<BulkMatchItemResult>,
 }

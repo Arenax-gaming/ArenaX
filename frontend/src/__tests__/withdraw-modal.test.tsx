@@ -20,10 +20,12 @@ describe("Withdraw validation", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /submit withdrawal/i }));
+    fireEvent.click(screen.getByRole("button", { name: /review withdrawal/i }));
 
+    // Form validation runs asynchronously on submit (zodResolver). An empty
+    // amount fails the required check before the positive-number refine.
     expect(
-      screen.getByText(/enter a valid amount greater than 0/i),
+      await screen.findByText(/amount is required/i),
     ).toBeInTheDocument();
     expect(
       screen.getByText(/destination address is required/i),
@@ -38,7 +40,7 @@ describe("Withdraw validation", () => {
       },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /submit withdrawal/i }));
+    fireEvent.click(screen.getByRole("button", { name: /review withdrawal/i }));
 
     await waitFor(() => {
       expect(

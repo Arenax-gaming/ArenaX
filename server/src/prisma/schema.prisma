@@ -1,0 +1,397 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  username      String    @unique
+  passwordHash  String
+  role          String    @default("USER")
+  isVerified    Boolean   @default(false)
+  bio           String?
+  socials       Json?
+  walletAddress String?   @unique
+  verificationToken        String?   @unique
+  verificationTokenExpires DateTime?
+  passwordResetToken      String?   @unique
+  passwordResetExpires   DateTime?
+  provider               String?   @default("EMAIL")
+  providerId             String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+  projects      Project[]
+  wallet        UserWallet?
+  refreshTokens RefreshToken[]
+  ledger        Ledger?
+  walletTransactions WalletTransaction[]
+  proposals     Proposal[] @relation("UserProposals")
+  votes         Vote[]     @relation("UserVotes")
+  reportedDisputes Dispute[] @relation("ReportedDisputes")
+  resolvedDisputes Dispute[] @relation("ResolvedDisputes")
+  auditLogs     AuditLog[]
+  refundsReviewed RefundRequest[] @relation("OperatorReviews")
+  kycReview     KycReview?
+  reviewedKycs  KycReview[]     @relation("ReviewerKyc")
+  walletKeyAccessAudits    WalletKeyAccessAudit[]    @relation("WalletKeyAccessActor")
+  walletRecoveryChallenges WalletRecoveryChallenge[]
+  bans                     Ban[] @relation("UserBans")
+  adminBans                Ban[] @relation("AdminBans")
+  reportedModerations      ModerationItem[] @relation("ReportedModerations")
+  reviewedModerations      ModerationItem[] @relation("ReviewedModerations")
+  playerAchievements       PlayerAchievement[]
+  achievementShares        AchievementShare[]
+  achievementNotifications AchievementNotification[]
+  hostedSessions           GameSession[]
+  gameSessionParticipations GameSessionPlayer[]
+  tournamentParticipations TournamentParticipant[]
+  tournamentRegistrations  TournamentRegistration[]
+  organizedTournaments     Tournament[]
+  leaderboardEntries       LeaderboardEntry[]
+  apiKeys                  ApiKey[]
+  notificationPreferences  NotificationPreference[]
+
+  @@index([deletedAt])
+  @@index([provider])
+  @@index([providerId])
+  @@index([verificationToken])
+  @@index([passwordResetToken])
+}
+
+enum AchievementCategory {
+  COMBAT
+  SOCIAL
+  PROGRESSION
+  SEASONAL
+}
+
+model Achievement {
+  id           String                @id @default(uuid())
+  key          String                @unique
+  name         String
+  description  String
+  category     AchievementCategory
+  targetValue  Int                   @default(1)
+  eventTypes   String[]
+  rewards      Json                  @default("{}")
+  hidden       Boolean               @default(false)
+  sortOrder    Int                   @default(0)
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  deletedAt    DateTime?
+  playerProgress PlayerAchievement[]
+  shares       AchievementShare[]
+  notifications AchievementNotification[]
+
+  @@index([category])
+  @@index([deletedAt])
+}
+
+model PlayerAchievement {
+  id              String    @id @default(uuid())
+  userId          String
+  achievementId   String
+  progress        Int       @default(0)
+  unlockedAt      DateTime?
+  rewardClaimedAt DateTime?
+  metadata        Json      @default("{}")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  achievement     Achievement @relation(fields: [achievementId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, achievementId])
+  @@index([userId])
+  @@index([achievementId])
+}
+
+model AchievementShare {
+  id            String   @id @default(uuid())
+  userId        String
+  achievementId String
+  shareSlug     String   @unique
+  caption       String?
+  platform      String?
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  achievement   Achievement @relation(fields: [achievementId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([achievementId])
+}
+
+model AchievementNotification {
+  id              String    @id @default(uuid())
+  userId          String
+  achievementId   String
+  type            String
+  payload         Json?
+  readAt          DateTime?
+  createdAt       DateTime  @default(now())
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  achievement     Achievement @relation(fields: [achievementId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@index([achievementId])
+}
+
+model NotificationPreference {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  eventType String   @map("event_type")
+  channel   String
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, eventType, channel])
+  @@index([userId])
+  @@map("notification_preferences")
+}
+
+model UserWallet {
+  id                 String    @id @default(uuid())
+  userId             String    @unique
+  publicKey          String    @unique
+  encryptedSecretKey String
+  encryptionVersion  Int       @default(1)
+  lastRotatedAt      DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  keyAccessAudits    WalletKeyAccessAudit[]
+  recoveryChallenges WalletRecoveryChallenge[]
+}
+
+model RefreshToken {
+  id                String   @id @default(uuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  familyId          String
+  tokenHash         String   @unique
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  parentTokenId     String?
+  replacedByTokenId String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([userId])
+  @@index([familyId])
+}
+
+model Project {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  ownerId     String
+  owner       User     @relation(fields: [ownerId], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  payments    Payment[]
+}
+
+model Payment {
+  id          String   @id @default(uuid())
+  projectId   String
+  project     Project  @relation(fields: [projectId], references: [id])
+  fromAddress String
+  toAddress   String
+  amount      String
+  asset       String   @default("USDC")
+  status      String   @default("PENDING") // PENDING, COMPLETED, FAILED, DEAD_LETTER
+  txHash      String?  @unique
+  retryCount  Int      @default(0)
+  nextRetryAt DateTime?
+  lastError   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  refundRequests RefundRequest[]
+}
+
+enum TxStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+enum Currency {
+  XLM
+  USDC
+  AX
+}
+
+enum TransactionType {
+  CREDIT
+  DEBIT
+  ESCROW_LOCK
+  ESCROW_RELEASE
+  ESCROW_SLASH
+  PLATFORM_FEE
+  PRIZE_POOL_FUND
+}
+
+// High-precision financial ledger per user per currency
+model Ledger {
+  id            String   @id @default(uuid())
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id])
+  xlmBalance    Decimal  @default(0) @db.Decimal(20, 7)
+  xlmEscrowed   Decimal  @default(0) @db.Decimal(20, 7)
+  usdcBalance   Decimal  @default(0) @db.Decimal(20, 7)
+  usdcEscrowed  Decimal  @default(0) @db.Decimal(20, 7)
+  axBalance     Decimal  @default(0) @db.Decimal(20, 7)
+  axEscrowed    Decimal  @default(0) @db.Decimal(20, 7)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// Admin related models
+model Ban {
+  id         String   @id @default(uuid())
+  userId     String
+  adminId    String?
+  reason     String
+  bannedAt   DateTime @default(now())
+  unbannedAt DateTime?
+  createdAt  DateTime @default(now())
+
+  user User @relation("UserBans", fields: [userId], references: [id], onDelete: Cascade)
+  admin User? @relation("AdminBans", fields: [adminId], references: [id])
+
+  @@index([userId])
+  @@index([adminId])
+}
+
+model GameConfig {
+  id                 String   @id @default(uuid())
+  maintenanceMode    Boolean  @default(false)
+  maxPlayersPerMatch Int      @default(8)
+  minPlayersToStart  Int      @default(2)
+  matchTimeout       Int      @default(3600)
+  dailyMatchLimit    Int      @default(100)
+  updatedAt          DateTime @updatedAt
+}
+
+enum ModerationStatus {
+  PENDING
+  REVIEWED
+  ACTIONED
+}
+
+model ModerationItem {
+  id             String           @id @default(uuid())
+  type           String
+  reportedUserId String
+  content        String
+  reportedAt     DateTime         @default(now())
+  status         ModerationStatus @default(PENDING)
+  flagged        Boolean          @default(false)
+  flagReason     String?
+  severity       String           @default("LOW")
+  reviewerId     String?
+  reviewedAt     DateTime?
+  actionTaken    String?
+
+  reportedUser User @relation("ReportedModerations", fields: [reportedUserId], references: [id], onDelete: Cascade)
+  reviewer     User? @relation("ReviewedModerations", fields: [reviewerId], references: [id])
+
+  @@index([reportedUserId])
+  @@index([status])
+  @@index([severity])
+}
+
+// Immutable transaction history with idempotency key
+model WalletTransaction {
+  id             String          @id @default(uuid())
+  userId         String
+  user           User            @relation(fields: [userId], references: [id])
+  idempotencyKey String          @unique
+  type           TransactionType
+  currency       Currency
+  amount         Decimal         @db.Decimal(20, 7)
+  balanceBefore  Decimal         @db.Decimal(20, 7)
+  balanceAfter   Decimal         @db.Decimal(20, 7)
+  escrowBefore   Decimal         @db.Decimal(20, 7)
+  escrowAfter    Decimal         @db.Decimal(20, 7)
+  matchId        String?
+  note           String?
+  createdAt      DateTime        @default(now())
+
+  @@index([userId])
+  @@index([idempotencyKey])
+  @@index([matchId])
+}
+
+model BlockchainTransaction {
+  id        String   @id @default(uuid())
+  userId    String?
+  txHash    String   @unique
+  type      String   // e.g., "WALLET_REGISTRATION", "CONTRACT_INVOKE"
+  status    TxStatus @default(PENDING)
+  payload   Json?
+  error     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model BlockchainEvent {
+  id            String   @id @default(uuid())
+  eventType     String // e.g., PAY_DONE
+  namespace     String
+  schemaVersion String
+  contractId    String
+  txHash        String
+  ledger        Int
+  data          Json
+  createdAt     DateTime @default(now())
+
+  @@index([namespace, schemaVersion, eventType])
+}
+
+enum WalletKeyAccessAction {
+  SIGN
+  EXPORT
+  RECOVERY_CHALLENGE_CREATED
+  RECOVERY_CHALLENGE_COMPLETED
+  ROTATION
+}
+
+enum WalletRecoveryChallengeStatus {
+  PENDING
+  COMPLETED
+  EXPIRED
+  CANCELLED
+}
+
+model WalletKeyAccessAudit {
+  id           String                @id @default(uuid())
+  walletId     String
+  actorUserId  String?
+  action       WalletKeyAccessAction
+  success      Boolean               @default(true)
+  requestId    String?
+  ipAddress    String?
+  userAgent    String?
+  reason       String?
+  keyVersion   Int?
+  metadata     Json?
+  previousHash String?
+  entryHash    String                @unique
+  createdAt    DateTime              @default(now())
+
+  wallet UserWallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  actor  User?      @relation("WalletKeyAccessActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([walletId, createdAt])
+  @@index([actorUserId, createdAt])
+}
