@@ -50,6 +50,46 @@ export const resolveDispute = async (req: Request, res: Response): Promise<void>
 };
 
 /**
+ * Manually trigger a bulk closure of stale open disputes (#1651).
+ *
+ * Mirrors what the daily scheduled job does, but as an explicit admin action:
+ * closes disputes OPEN for longer than `olderThanDays` (default 30) with
+ * reason `auto_closed_stale`, resolves each match in favour of its original
+ * result, notifies both parties, and returns the number of disputes closed.
+ * Disputes with active evidence submissions are excluded by the service.
+ */
+export const bulkCloseDisputes = async (req: Request, res: Response): Promise<void> => {
+    try {
+        const rawOlderThanDays = Number(req.body?.olderThanDays);
+        const olderThanDays =
+            req.body?.olderThanDays === undefined
+                ? undefined
+                : Number.isSafeInteger(rawOlderThanDays) && rawOlderThanDays >= 1 && rawOlderThanDays <= 365
+                    ? rawOlderThanDays
+                    : NaN;
+
+        if (Number.isNaN(olderThanDays)) {
+            res.status(400).json({ error: 'olderThanDays must be an integer between 1 and 365' });
+            return;
+        }
+
+        const result = await matchService.closeStaleDisputes({
+            olderThanDays,
+            actorId: req.user!.id,
+        });
+
+        res.status(200).json({
+            closed: result.closed,
+            disputeIds: result.closedDisputeIds,
+            skippedForActiveEvidence: result.skippedForActiveEvidence,
+            olderThanDays: result.olderThanDays,
+        });
+    } catch (error) {
+        res.status(500).json({ error: (error as Error).message });
+    }
+};
+
+/**
  * Generate a short-lived signed URL for a piece of dispute evidence
  * (screenshots, replay data) instead of exposing the underlying S3 object
  * directly (#1570).

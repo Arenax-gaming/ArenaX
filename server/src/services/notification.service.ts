@@ -12,6 +12,7 @@ export type NotificationType =
   | 'tournament_started'
   | 'tournament-start'
   | 'dispute_resolved'
+  | 'dispute_auto_closed'
   | 'system_alert'
   | string;
 
@@ -64,6 +65,7 @@ export const DEFAULT_EVENT_TYPES = [
   'payment_received',
   'friend_request',
   'dispute_resolved',
+  'dispute_auto_closed',
   'system_alert',
 ];
 
