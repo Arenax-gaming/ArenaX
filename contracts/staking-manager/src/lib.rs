@@ -12,6 +12,7 @@
 
 mod flexible_rewards;
 mod validator_penalty;
+mod vesting;
 mod voting_escrow;
 
 use arenax_events::staking as events;
@@ -20,6 +21,7 @@ use soroban_sdk::{contract, contractimpl, contracttype, token, Address, BytesN, 
 use flexible_rewards::{calc_pending as calc_flexible_pending, early_exit_penalty};
 pub use flexible_rewards::{FlexiblePosition, RewardPool};
 use validator_penalty::ValidatorPenaltyManager;
+pub use vesting::VestingSchedule;
 
 use lp_incentives::{calc_fee_share, calc_il_protection, calc_lp_rewards, dynamic_rate};
 pub use lp_incentives::{LpPerformanceRecord, LpPoolConfig, LpPosition};
@@ -85,6 +87,8 @@ pub enum DataKey {
     StorageSchemaVersion,
     ScheduledUpgrade,
     PreviousWasmHash,
+    RewardVestingSchedule,
+    RewardEscrow(Address, Option<u32>),
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -330,6 +334,18 @@ impl StakingManager {
         env.storage().instance().set(&DataKey::RewardConfig, &cfg);
     }
 
+    /// Set the schedule for future general and flexible staking reward allocations.
+    pub fn set_reward_vesting(env: Env, vesting_schedule: VestingSchedule) {
+        Self::require_admin(&env);
+        assert!(
+            vesting_schedule.cliff_ledgers < vesting_schedule.total_ledgers,
+            "vesting cliff must be shorter than total duration"
+        );
+        env.storage()
+            .instance()
+            .set(&DataKey::RewardVestingSchedule, &vesting_schedule);
+    }
+
     /// Fund the reward pool (admin deposits AX tokens)
     pub fn fund_reward_pool(env: Env, funder: Address, amount: i128) {
         Self::require_not_paused(&env);
@@ -415,7 +431,8 @@ impl StakingManager {
         events::emit_staked(&env, &user, &BytesN::from_array(&env, &[0u8; 32]), amount);
     }
 
-    /// Claim accrued rewards without unstaking.
+    /// Allocate accrued rewards and claim the vested balance.
+    /// Returns zero when no vested rewards can be paid.
     pub fn claim_rewards(env: Env, user: Address) -> i128 {
         Self::require_not_paused(&env);
         user.require_auth();
@@ -426,45 +443,26 @@ impl StakingManager {
             .get(&DataKey::RewardConfig)
             .unwrap();
         let now = env.ledger().timestamp();
-        let mut pos: RewardStakePosition = env
-            .storage()
-            .persistent()
-            .get(&DataKey::RewardStake(user.clone()))
-            .expect("no stake found");
-
-        let accrued = Self::calc_pending(&pos, &cfg, now) + pos.pending_rewards;
-        if accrued <= 0 {
-            panic!("no rewards to claim");
+        let key = DataKey::RewardStake(user.clone());
+        let storage = env.storage().persistent();
+        let mut accrued = 0;
+        if let Some(mut pos) = storage.get::<_, RewardStakePosition>(&key) {
+            accrued = Self::calc_pending(&pos, &cfg, now) + pos.pending_rewards;
+            if accrued > 0 {
+                pos.pending_rewards = 0;
+                pos.last_reward_ts = now;
+                storage.set(&key, &pos);
+            }
         }
 
-        let pool: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardPool)
-            .unwrap_or(0);
-        let payout = accrued.min(pool);
-        if payout == 0 {
-            panic!("reward pool empty");
+        let payout = vesting::release(&env, &user, None, accrued);
+        if payout > 0 {
+            events::emit_withdrawn(&env, &user, &BytesN::from_array(&env, &[0u8; 32]), payout);
         }
-
-        pos.pending_rewards = 0;
-        pos.last_reward_ts = now;
-        env.storage()
-            .persistent()
-            .set(&DataKey::RewardStake(user.clone()), &pos);
-        env.storage()
-            .instance()
-            .set(&DataKey::RewardPool, &(pool - payout));
-
-        let ax_token = Self::get_ax_token(env.clone());
-        let contract_addr = env.current_contract_address();
-        token::Client::new(&env, &ax_token).transfer(&contract_addr, &user, &payout);
-
-        events::emit_withdrawn(&env, &user, &BytesN::from_array(&env, &[0u8; 32]), payout);
         payout
     }
 
-    /// Unstake all tokens (claims pending rewards first).
+    /// Return principal and release vested rewards. Escrow survives unstaking.
     pub fn unstake_rewards(env: Env, user: Address) {
         Self::require_not_paused(&env);
         user.require_auth();
@@ -482,27 +480,6 @@ impl StakingManager {
             .expect("no stake found");
 
         let accrued = Self::calc_pending(&pos, &cfg, now) + pos.pending_rewards;
-        let pool: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardPool)
-            .unwrap_or(0);
-        let reward_payout = accrued.min(pool);
-
-        let ax_token = Self::get_ax_token(env.clone());
-        let contract_addr = env.current_contract_address();
-        let client = token::Client::new(&env, &ax_token);
-
-        // Return principal
-        client.transfer(&contract_addr, &user, &pos.amount);
-        // Pay rewards if any
-        if reward_payout > 0 {
-            client.transfer(&contract_addr, &user, &reward_payout);
-            env.storage()
-                .instance()
-                .set(&DataKey::RewardPool, &(pool - reward_payout));
-        }
-
         let total: i128 = env
             .storage()
             .instance()
@@ -515,6 +492,14 @@ impl StakingManager {
             .persistent()
             .remove(&DataKey::RewardStake(user.clone()));
 
+        vesting::release(&env, &user, None, accrued);
+        let ax_token = Self::get_ax_token(env.clone());
+        token::Client::new(&env, &ax_token).transfer(
+            &env.current_contract_address(),
+            &user,
+            &pos.amount,
+        );
+
         events::emit_withdrawn(
             &env,
             &user,
@@ -523,7 +508,7 @@ impl StakingManager {
         );
     }
 
-    /// View pending rewards without claiming.
+    /// View unpaid rewards, including amounts still locked in escrow.
     pub fn pending_rewards(env: Env, user: Address) -> i128 {
         let cfg: RewardConfig = env
             .storage()
@@ -531,15 +516,14 @@ impl StakingManager {
             .get(&DataKey::RewardConfig)
             .unwrap();
         let now = env.ledger().timestamp();
-        if let Some(pos) = env
+        let accrued = env
             .storage()
             .persistent()
-            .get::<DataKey, RewardStakePosition>(&DataKey::RewardStake(user))
-        {
-            Self::calc_pending(&pos, &cfg, now) + pos.pending_rewards
-        } else {
-            0
-        }
+            .get::<_, RewardStakePosition>(&DataKey::RewardStake(user.clone()))
+            .map_or(0, |pos| {
+                Self::calc_pending(&pos, &cfg, now) + pos.pending_rewards
+            });
+        accrued + vesting::pending(&env, user, None)
     }
 
     pub fn get_reward_stake(env: Env, user: Address) -> Option<RewardStakePosition> {
@@ -975,56 +959,36 @@ impl StakingManager {
         events::emit_flexible_staked(&env, &user, pool_id, amount);
     }
 
-    /// Claim accrued rewards from a pool without touching principal.
+    /// Allocate accrued rewards and claim the vested balance.
+    /// Returns zero when no vested rewards can be paid.
     pub fn claim_flexible_rewards(env: Env, user: Address, pool_id: u32) -> i128 {
         Self::require_not_paused(&env);
         user.require_auth();
 
         let pool = Self::get_reward_pool(env.clone(), pool_id);
-        let key = DataKey::FlexiblePosition(user.clone(), pool_id);
-        let mut pos: FlexiblePosition = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .expect("no position found");
-
         let now = env.ledger().timestamp();
-        let accrued = calc_flexible_pending(&pos, pool.apy_bps, now) + pos.pending_rewards;
-        if accrued <= 0 {
-            panic!("no rewards to claim");
+        let key = DataKey::FlexiblePosition(user.clone(), pool_id);
+        let storage = env.storage().persistent();
+        let mut accrued = 0;
+        if let Some(mut pos) = storage.get::<_, FlexiblePosition>(&key) {
+            accrued = calc_flexible_pending(&pos, pool.apy_bps, now) + pos.pending_rewards;
+            if accrued > 0 {
+                pos.pending_rewards = 0;
+                pos.last_reward_ts = now;
+                storage.set(&key, &pos);
+            }
         }
 
-        let reserve: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardPool)
-            .unwrap_or(0);
-        let payout = accrued.min(reserve);
-        if payout == 0 {
-            panic!("reward reserve empty");
+        let payout = vesting::release(&env, &user, Some(pool_id), accrued);
+        if payout > 0 {
+            events::emit_flexible_claimed(&env, &user, pool_id, payout);
         }
-
-        pos.pending_rewards = 0;
-        pos.last_reward_ts = now;
-        env.storage().persistent().set(&key, &pos);
-        env.storage()
-            .instance()
-            .set(&DataKey::RewardPool, &(reserve - payout));
-
-        let ax_token = Self::get_ax_token(env.clone());
-        token::Client::new(&env, &ax_token).transfer(
-            &env.current_contract_address(),
-            &user,
-            &payout,
-        );
-
-        events::emit_flexible_claimed(&env, &user, pool_id, payout);
         payout
     }
 
     /// Unstake a position in full. Withdrawing a locked pool before
     /// `unlock_at` forfeits `early_exit_penalty_bps` of principal to the
-    /// treasury (admin); accrued rewards up to now are still paid out.
+    /// treasury (admin). Escrow survives unstaking.
     pub fn unstake_flexible(env: Env, user: Address, pool_id: u32) {
         Self::require_not_paused(&env);
         user.require_auth();
@@ -1039,30 +1003,9 @@ impl StakingManager {
 
         let now = env.ledger().timestamp();
         let accrued = calc_flexible_pending(&pos, pool.apy_bps, now) + pos.pending_rewards;
-        let reserve: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardPool)
-            .unwrap_or(0);
-        let reward_payout = accrued.max(0).min(reserve);
-
         let penalty =
             early_exit_penalty(pos.amount, pool.early_exit_penalty_bps, now, pos.unlock_at);
         let principal_out = pos.amount - penalty;
-
-        let ax_token = Self::get_ax_token(env.clone());
-        let client = token::Client::new(&env, &ax_token);
-        client.transfer(&env.current_contract_address(), &user, &principal_out);
-        if reward_payout > 0 {
-            client.transfer(&env.current_contract_address(), &user, &reward_payout);
-            env.storage()
-                .instance()
-                .set(&DataKey::RewardPool, &(reserve - reward_payout));
-        }
-        if penalty > 0 {
-            let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-            client.transfer(&env.current_contract_address(), &admin, &penalty);
-        }
 
         pool.total_staked = (pool.total_staked - pos.amount).max(0);
         env.storage()
@@ -1070,22 +1013,30 @@ impl StakingManager {
             .set(&DataKey::Pool(pool_id), &pool);
         env.storage().persistent().remove(&key);
 
+        vesting::release(&env, &user, Some(pool_id), accrued);
+        let ax_token = Self::get_ax_token(env.clone());
+        let client = token::Client::new(&env, &ax_token);
+        client.transfer(&env.current_contract_address(), &user, &principal_out);
+        if penalty > 0 {
+            let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+            client.transfer(&env.current_contract_address(), &admin, &penalty);
+        }
+
         events::emit_flexible_unstaked(&env, &user, pool_id, principal_out, penalty);
     }
 
-    /// View pending rewards for a pool position without claiming.
+    /// View unpaid rewards, including amounts still locked in escrow.
     pub fn pending_flexible_rewards(env: Env, user: Address, pool_id: u32) -> i128 {
         let pool = Self::get_reward_pool(env.clone(), pool_id);
         let now = env.ledger().timestamp();
-        if let Some(pos) = env
+        let accrued = env
             .storage()
             .persistent()
-            .get::<DataKey, FlexiblePosition>(&DataKey::FlexiblePosition(user, pool_id))
-        {
-            calc_flexible_pending(&pos, pool.apy_bps, now) + pos.pending_rewards
-        } else {
-            0
-        }
+            .get::<_, FlexiblePosition>(&DataKey::FlexiblePosition(user.clone(), pool_id))
+            .map_or(0, |pos| {
+                calc_flexible_pending(&pos, pool.apy_bps, now) + pos.pending_rewards
+            });
+        accrued + vesting::pending(&env, user, Some(pool_id))
     }
 
     pub fn get_flexible_position(
