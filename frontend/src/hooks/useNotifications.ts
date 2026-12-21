@@ -23,6 +23,7 @@ import {
   InfiniteData,
 } from '@tanstack/react-query';
 import { pinnedFetch } from '@/api/certificatePinning';
+import { api } from '@/lib/api';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -112,6 +113,12 @@ export function useNotifications() {
       queryClient.invalidateQueries({ queryKey: NOTIFICATIONS_QUERY_KEY }),
   });
 
+  const dismissMutation = useMutation({
+    mutationFn: (id: string) => api.deleteNotification(id),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: NOTIFICATIONS_QUERY_KEY }),
+  });
+
   // ── WebSocket push helper ──────────────────────────────────────────────────
 
   /**
@@ -148,6 +155,7 @@ export function useNotifications() {
     fetchNextPage: query.fetchNextPage,
     markRead: (id: string) => markReadMutation.mutate(id),
     markAllRead: () => markAllReadMutation.mutate(),
+    dismissNotification: (id: string) => dismissMutation.mutateAsync(id),
     prependNotification,
     refetch: query.refetch,
   };
