@@ -8,6 +8,7 @@ import { confirmationService } from '../services/confirmation.service';
 import { MaintenanceService } from '../services/maintenance.service';
 import { extractAssetKey, generateSignedAssetUrl } from '../services/storage.service';
 import { logger } from '../services/logger.service';
+import { dlqService } from '../services/kafka/dlq.service';
 
 const matchService = new MatchService();
 const adminService: AdminService = createAdminService();
@@ -489,4 +490,36 @@ export const disableMaintenance = async (req: Request, res: Response): Promise<v
 
 export const getMaintenanceStatus = (req: Request, res: Response): void => {
     res.status(200).json(MaintenanceService.getInstance().getStatus());
+};
+
+export const listDlqEntries = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const page  = Math.max(1, parseInt(String(req.query.page  ?? '1'), 10));
+    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10)));
+    const result = await dlqService.listUnresolved(page, limit);
+    res.status(200).json(result);
+  } catch (error) {
+    res.status(500).json({ error: (error as Error).message });
+  }
+};
+
+export const replayDlqEntry = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const entry = await dlqService.replay(id, req.user!.id);
+    await AuditService.logAction({
+      adminId: req.user!.id,
+      action: 'REPLAY_DLQ_ENTRY',
+      targetType: 'KAFKA_DLQ',
+      targetId: id,
+      details: { topic: entry.topic },
+      requestId: req.auditContext?.requestId,
+      ipAddress: req.auditContext?.ipAddress,
+      userAgent: req.auditContext?.userAgent,
+    });
+    res.status(200).json(entry);
+  } catch (error) {
+    const statusCode = (error as any).statusCode ?? 500;
+    res.status(statusCode).json({ error: (error as Error).message });
+  }
 };

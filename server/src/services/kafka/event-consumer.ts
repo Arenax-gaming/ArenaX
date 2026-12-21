@@ -72,7 +72,7 @@ export abstract class EventConsumer<TPayload = unknown> {
         topic: msg.topic,
         offset: msg.message.offset,
       });
-      await DLQHandler.send(this.dlqTopic, msg.message, 'parse_error', 'invalid JSON');
+      await DLQHandler.send(this.dlqTopic, msg.message, 'parse_error', 'invalid JSON', msg);
       await this.commit(msg);
       return;
     }
@@ -108,7 +108,7 @@ export abstract class EventConsumer<TPayload = unknown> {
       eventType: envelope.eventType,
       dlqTopic: this.dlqTopic,
     });
-    await DLQHandler.send(this.dlqTopic, msg.message, 'max_retries_exceeded', errMsg);
+    await DLQHandler.send(this.dlqTopic, msg.message, 'max_retries_exceeded', errMsg, msg);
     await this.commit(msg);
   }
 

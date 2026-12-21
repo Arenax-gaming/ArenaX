@@ -18,7 +18,9 @@ import {
     scheduleMaintenance,
     enableMaintenanceImmediately,
     disableMaintenance,
-    getMaintenanceStatus
+    getMaintenanceStatus,
+    listDlqEntries,
+    replayDlqEntry,
 } from '../controllers/admin.controller';
 import {
     searchAuditLogs,
@@ -111,5 +113,9 @@ router.post('/maintenance/schedule', restrictToScope('SYSTEM:WRITE'), scheduleMa
 router.post('/maintenance/enable', restrictToScope('SYSTEM:WRITE'), enableMaintenanceImmediately);
 router.post('/maintenance/disable', restrictToScope('SYSTEM:WRITE'), disableMaintenance);
 router.get('/maintenance/status', getMaintenanceStatus);
+
+// Kafka DLQ management
+router.get('/kafka/dlq', listDlqEntries);
+router.post('/kafka/dlq/:id/replay', replayDlqEntry);
 
 export default router;
