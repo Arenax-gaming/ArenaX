@@ -27,6 +27,8 @@ import eventMonitoringService from './services/event-monitoring.service';
 import {
   startDisputeAutoCloseScheduler,
   stopDisputeAutoCloseScheduler,
+  startVacuumScheduler,
+  stopVacuumScheduler,
 } from './jobs/tournament.job';
 
 const nodeEnv = process.env.NODE_ENV ?? 'development';
@@ -112,6 +114,7 @@ const gracefulShutdown = (signal: string) => {
     stopMemoryMonitor();
     eventMonitoringService.stop();
     stopDisputeAutoCloseScheduler();
+    stopVacuumScheduler();
     // Best-effort: flush in-flight spans before we exit.
     shutdownTracing().catch(() => {});
 
@@ -201,6 +204,9 @@ if (env.NODE_ENV !== 'test') {
             // Daily auto-close of stale open disputes (#1651). Safe to start
             // here only: it touches the database, which is warm by now.
             startDisputeAutoCloseScheduler();
+
+            // Nightly VACUUM ANALYSE at 03:00 UTC.
+            startVacuumScheduler();
         });
     }
 

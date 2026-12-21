@@ -1,7 +1,7 @@
 import { TournamentStatus } from '@prisma/client';
 import { TournamentService } from '../services/tournament.service';
 import { logger } from '../services/logger.service';
-import { getDatabaseClient } from '../services/database.service';
+import { getDatabaseClient, vacuumAnalyse, isVacuumRunning } from '../services/database.service';
 import { MatchService } from '../services/match.service';
 
 const tournamentService = new TournamentService();
@@ -307,4 +307,59 @@ export const stopDisputeAutoCloseScheduler = (): void => {
     clearInterval(disputeAutoCloseTimer);
     disputeAutoCloseTimer = null;
   }
+};
+
+// ── Nightly VACUUM ANALYSE scheduler ─────────────────────────────────────────
+//
+// Runs VACUUM ANALYSE on the 10 largest tables every night at 03:00 UTC.
+// The pattern mirrors the dispute-close scheduler: an hourly tick checks
+// whether the target UTC hour has been reached today, and a day+hour key
+// guards against running more than once in that window.  A running vacuum
+// is not duplicated (guarded by `isVacuumRunning()` inside `vacuumAnalyse`).
+
+let vacuumTimer: ReturnType<typeof setInterval> | null = null;
+let vacuumLastRunKey: string | null = null;
+
+/** Key encoding the UTC day + hour so the job fires at most once per hour slot. */
+const vacuumRunKey = (date: Date): string =>
+    `${date.toISOString().slice(0, 10)}_${date.getUTCHours()}`;
+
+/** Target UTC hour for the nightly run. */
+const VACUUM_UTC_HOUR = 3;
+
+export const runNightlyVacuum = async (): Promise<void> => {
+    const now = new Date();
+    if (now.getUTCHours() !== VACUUM_UTC_HOUR) return;
+
+    const key = vacuumRunKey(now);
+    if (vacuumLastRunKey === key) return;   // already ran this hour slot
+    if (isVacuumRunning()) return;          // a manual or concurrent run is in progress
+
+    vacuumLastRunKey = key;
+    try {
+        await vacuumAnalyse('schedule');
+    } catch (error) {
+        logger.error('Nightly vacuum scheduler tick failed', { error });
+    }
+};
+
+export const startVacuumScheduler = (options: { tickMs?: number } = {}): void => {
+    if (vacuumTimer) return;
+
+    const tickMs = options.tickMs ?? 60 * 60 * 1000; // hourly tick
+
+    vacuumTimer = setInterval(() => {
+        runNightlyVacuum().catch((error) => {
+            logger.error('Vacuum scheduler tick failed', { error });
+        });
+    }, tickMs);
+
+    vacuumTimer.unref?.();
+};
+
+export const stopVacuumScheduler = (): void => {
+    if (vacuumTimer) {
+        clearInterval(vacuumTimer);
+        vacuumTimer = null;
+    }
 };
