@@ -4,7 +4,11 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Eye, EyeOff, Shield, Mail, User, Lock, Check, ChevronRight, Monitor, LogOut } from "lucide-react";
+import {
+  Eye, EyeOff, Shield, Mail, User, Lock, Check,
+  ChevronRight, Monitor, LogOut, Trash2, Download,
+  AlertTriangle,
+} from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import {
   Card,
@@ -28,6 +32,11 @@ import {
   type AccountSettingsFormData,
 } from "@/lib/validations/auth";
 import type { AccountSettings as AccountSettingsType } from "@/types/settings";
+import {
+  useDeleteAccount,
+  DELETION_REASONS,
+  type DeletionReason,
+} from "@/hooks/useSettings";
 
 interface AccountSettingsProps {
   settings: AccountSettingsType;

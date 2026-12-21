@@ -1198,6 +1198,46 @@ class ApiClient {
     });
   }
 
+  // ── Account deletion (#1634) ──────────────────────────────────────────────────
+
+  /**
+   * DELETE /api/users/me
+   *
+   * Permanently deletes the authenticated account.
+   * `password` is required by the server to confirm intent.
+   * `reason` is an optional free-text field for the deletion reason.
+   */
+  async deleteAccount(payload: {
+    password: string;
+    reason?: string;
+  }): Promise<{ message: string }> {
+    return this.request<{ message: string }>("/users/me", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * GET /api/users/me/data-export
+   *
+   * Requests a full data export for the current user.
+   * Returns a Blob that the caller can download directly.
+   */
+  async requestDataExport(): Promise<Blob> {
+    const url = `${this.baseURL}/users/me/data-export`;
+    const response = await pinnedFetch(url, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(
+        (err as { message?: string }).message ?? `HTTP ${response.status}`,
+      );
+    }
+    return response.blob();
+  }
+
   // ── Player Comparison (Issue #1398) ──────────────────────────────────────────
 
   /**

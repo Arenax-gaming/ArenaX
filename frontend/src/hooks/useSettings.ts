@@ -435,6 +435,125 @@ export function useSettings() {
   };
 }
 
+// ─── Account deletion (#1634) ─────────────────────────────────────────────────
+
+const DELETION_REASONS = [
+  "I no longer want to use the service",
+  "I have a duplicate account",
+  "Privacy concerns",
+  "Too many emails / notifications",
+  "Other",
+] as const;
+
+export type DeletionReason = (typeof DELETION_REASONS)[number];
+export { DELETION_REASONS };
+
+export interface DeleteAccountState {
+  /** 1 = reason, 2 = data export, 3 = password confirm */
+  step: 1 | 2 | 3;
+  reason: DeletionReason | "";
+  isExporting: boolean;
+  exportError: string | null;
+  password: string;
+  isDeleting: boolean;
+  deleteError: string | null;
+}
+
+const INITIAL_DELETE_STATE: DeleteAccountState = {
+  step: 1,
+  reason: "",
+  isExporting: false,
+  exportError: null,
+  password: "",
+  isDeleting: false,
+  deleteError: null,
+};
+
+export function useDeleteAccount() {
+  const [state, setState] = useState<DeleteAccountState>(INITIAL_DELETE_STATE);
+
+  const setStep = (step: 1 | 2 | 3) =>
+    setState((s) => ({ ...s, step, deleteError: null }));
+
+  const setReason = (reason: DeletionReason | "") =>
+    setState((s) => ({ ...s, reason }));
+
+  const setPassword = (password: string) =>
+    setState((s) => ({ ...s, password, deleteError: null }));
+
+  const reset = () => setState(INITIAL_DELETE_STATE);
+
+  /** Downloads the user's full data archive then advances to step 3. */
+  const downloadDataExport = useCallback(async () => {
+    setState((s) => ({ ...s, isExporting: true, exportError: null }));
+    try {
+      const blob = await api.requestDataExport();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const stamp = new Date().toISOString().split("T")[0];
+      // Prefer the filename the server advertises; fall back to a sensible default.
+      a.download = `arenax-data-export-${stamp}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        exportError:
+          err instanceof Error ? err.message : "Export failed. Please try again.",
+      }));
+    } finally {
+      setState((s) => ({ ...s, isExporting: false }));
+    }
+  }, []);
+
+  /**
+   * Submits the final deletion request.
+   * On success: wipes every localStorage key then redirects to /.
+   * On wrong-password: sets deleteError without resetting the modal.
+   */
+  const confirmDelete = useCallback(async () => {
+    if (!state.password) {
+      setState((s) => ({ ...s, deleteError: "Please enter your password." }));
+      return;
+    }
+
+    setState((s) => ({ ...s, isDeleting: true, deleteError: null }));
+    try {
+      await api.deleteAccount({
+        password: state.password,
+        reason: state.reason || undefined,
+      });
+
+      // Clear all local data before leaving.
+      try {
+        localStorage.clear();
+      } catch {
+        // localStorage might be unavailable in some environments.
+      }
+
+      window.location.assign("/");
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      // Surface the error without resetting the modal so the user can retry.
+      setState((s) => ({ ...s, deleteError: message, isDeleting: false }));
+    }
+  }, [state.password, state.reason]);
+
+  return {
+    ...state,
+    setStep,
+    setReason,
+    setPassword,
+    reset,
+    downloadDataExport,
+    confirmDelete,
+  };
+}
+
 // ─── Linked platform accounts (#1710) ─────────────────────────────────────────
 
 export const LINKED_ACCOUNTS_STORAGE_KEY = "arenax_linked_accounts";
