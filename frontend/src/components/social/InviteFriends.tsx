@@ -398,7 +398,7 @@ export function QuickInviteButton({
     >
       {isPending ? (
         <>
-          <svg className="animate-spin h-4 w-4 mr-1" viewBox="0 0 24 24">
+          <svg className="motion-safe:animate-spin h-4 w-4 mr-1" viewBox="0 0 24 24">
             <circle
               className="opacity-25"
               cx="12"

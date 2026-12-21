@@ -387,13 +387,13 @@ export function JoinTournamentButton({
         >
           <div
             ref={modalRef}
-            className="bg-card border rounded-xl shadow-2xl max-w-sm w-full animate-in fade-in zoom-in-95 overflow-hidden flex flex-col max-h-[calc(100vh-2rem)]"
+            className="bg-card border rounded-xl shadow-2xl max-w-sm w-full motion-safe:animate-in fade-in zoom-in-95 overflow-hidden flex flex-col max-h-[calc(100vh-2rem)]"
           >
             {/* Header */}
             <div className="flex items-center justify-between p-5 sm:p-6 border-b">
               <div className="flex items-center gap-3">
                 {joinState === "pending" && (
-                  <Clock className="h-5 w-5 text-primary dark:text-primary/80 animate-spin" />
+                  <Clock className="h-5 w-5 text-primary dark:text-primary/80 motion-safe:animate-spin" />
                 )}
                 {joinState === "confirmed" && (
                   <CheckCircle className="h-5 w-5 text-success dark:text-success/80" />
@@ -491,7 +491,7 @@ export function JoinTournamentButton({
               {joinState === "pending" && (
                 <div className="space-y-3 py-2 text-center" role="status" aria-live="polite">
                   <div className="flex justify-center">
-                    <RefreshCw className="h-8 w-8 text-primary animate-spin" />
+                    <RefreshCw className="h-8 w-8 text-primary motion-safe:animate-spin" />
                   </div>
                   <p className="text-sm font-medium text-foreground">
                     Reserving your seat with the server…

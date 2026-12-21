@@ -32,7 +32,7 @@ export default async function ProfilePage({ params }: { params: Promise<{ id: st
   return (
     <Suspense
       fallback={
-        <div className="container mx-auto px-4 py-8 animate-pulse">
+        <div className="container mx-auto px-4 py-8 motion-safe:animate-pulse">
           <div className="h-32 bg-muted rounded-xl mb-6" />
         </div>
       }

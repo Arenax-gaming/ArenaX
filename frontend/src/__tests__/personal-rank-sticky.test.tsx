@@ -63,7 +63,9 @@ describe('PersonalRank', () => {
 
   it('shows a loading skeleton initially', () => {
     render(<PersonalRank {...defaultProps} />);
-    expect(document.querySelector('.animate-pulse')).toBeInTheDocument();
+    expect(
+      document.querySelector('[class~="motion-safe:animate-pulse"]'),
+    ).toBeInTheDocument();
   });
 
   it('renders rank, ELO, and rank-change delta after data loads', async () => {

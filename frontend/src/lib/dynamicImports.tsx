@@ -8,7 +8,7 @@ import React from 'react';
 
 // Loading component for dynamic imports
 const LoadingSkeleton: React.FC<{ height?: string }> = ({ height = 'h-64' }) => (
-  <div className={`animate-pulse bg-gray-200 rounded ${height}`} />
+  <div className={`motion-safe:animate-pulse bg-gray-200 rounded ${height}`} />
 );
 
 // Tournament components

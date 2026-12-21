@@ -43,7 +43,9 @@ describe('DataTable', () => {
 
   it('shows loading state', () => {
     render(<DataTable columns={columns} data={[]} loading={true} />);
-    expect(document.querySelector('.animate-spin')).toBeInTheDocument();
+    expect(
+      document.querySelector('[class~="motion-safe:animate-spin"]'),
+    ).toBeInTheDocument();
   });
 
   it('shows empty message', () => {

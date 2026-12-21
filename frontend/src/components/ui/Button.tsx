@@ -69,7 +69,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           <>
             {/* Spinner — hidden from AT; sr-only label provides context */}
             <svg
-              className="mr-2 h-4 w-4 animate-spin"
+              className="mr-2 h-4 w-4 motion-safe:animate-spin"
               xmlns="http://www.w3.org/2000/svg"
               fill="none"
               viewBox="0 0 24 24"

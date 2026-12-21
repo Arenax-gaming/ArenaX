@@ -99,7 +99,7 @@ export default function NotificationSettingsPage() {
   );
 
   return (
-    <div className="py-8 max-w-3xl mx-auto space-y-6 animate-in fade-in duration-500">
+    <div className="py-8 max-w-3xl mx-auto space-y-6 motion-safe:animate-in fade-in duration-500">
       <Card>
         <CardHeader>
           <CardTitle>Notification Settings</CardTitle>

@@ -54,7 +54,7 @@ export function FriendRequestButton({
       className={cn("gap-1.5", className)}
     >
       {isPending ? (
-        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+        <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
       ) : isRequested ? (
         <Check className="h-4 w-4" aria-hidden="true" />
       ) : (

@@ -15,6 +15,7 @@ import { Flame, Gift, Trophy, Sparkles } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/utils";
+import { useReducedMotion } from "@/hooks/useReducedMotion";
 import {
   HISTORY_DAYS,
   MILESTONES,
@@ -39,6 +40,8 @@ function nextMilestone(current: number): Milestone | null {
 }
 
 function MilestoneConfetti({ milestone }: { milestone: Milestone }) {
+  const prefersReducedMotion = useReducedMotion();
+
   return (
     <div
       className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
@@ -47,16 +50,21 @@ function MilestoneConfetti({ milestone }: { milestone: Milestone }) {
     >
       <div className="absolute inset-x-0 top-0 flex justify-center">
         <motion.div
-          initial={{ opacity: 0, y: -12, scale: 0.8 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -8 }}
+          initial={
+            prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.8 }
+          }
+          animate={
+            prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }
+          }
+          exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+          transition={{ duration: prefersReducedMotion ? 0.12 : 0.3 }}
           className="flex items-center gap-2 rounded-full bg-orange-500 px-4 py-2 text-sm font-bold text-white shadow-lg"
         >
           <Sparkles className="h-4 w-4" aria-hidden="true" />
           {milestone}-day milestone!
         </motion.div>
       </div>
-      {Array.from({ length: 24 }, (_, index) => (
+      {!prefersReducedMotion && Array.from({ length: 24 }, (_, index) => (
         <motion.span
           key={index}
           initial={{ opacity: 1, y: -12, x: 0, rotate: 0 }}
@@ -79,11 +87,11 @@ function StreakSkeleton() {
   return (
     <Card>
       <CardHeader className="pb-3">
-        <div className="h-4 w-32 animate-pulse rounded bg-muted" />
+        <div className="h-4 w-32 motion-safe:animate-pulse rounded bg-muted" />
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="h-12 w-24 animate-pulse rounded bg-muted" />
-        <div className="h-20 w-full animate-pulse rounded bg-muted" />
+        <div className="h-12 w-24 motion-safe:animate-pulse rounded bg-muted" />
+        <div className="h-20 w-full motion-safe:animate-pulse rounded bg-muted" />
       </CardContent>
     </Card>
   );
@@ -158,6 +166,7 @@ function CalendarHeatMap({ calendar }: { calendar: StreakDay[] }) {
 }
 
 export function LoginStreak() {
+  const prefersReducedMotion = useReducedMotion();
   const {
     current,
     longest,
@@ -258,9 +267,13 @@ export function LoginStreak() {
             >
               <motion.div
                 className="h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400"
-                initial={{ width: 0 }}
+                initial={prefersReducedMotion ? false : { width: 0 }}
                 animate={{ width: `${nextProgress}%` }}
-                transition={{ duration: 0.7, ease: "easeOut" }}
+                transition={
+                  prefersReducedMotion
+                    ? { duration: 0 }
+                    : { duration: 0.7, ease: "easeOut" }
+                }
               />
             </div>
           </div>

@@ -130,7 +130,9 @@ describe('UnlockAnimation — sparkles', () => {
       <UnlockAnimation achievement={legendaryAchievement} onClose={() => {}} />,
     );
     act(() => jest.advanceTimersByTime(100));
-    const sparkles = container.querySelectorAll('.animate-ping');
+    const sparkles = container.querySelectorAll(
+      '[class~="motion-safe:animate-ping"]',
+    );
     expect(sparkles.length).toBeGreaterThan(0);
   });
 
@@ -140,7 +142,9 @@ describe('UnlockAnimation — sparkles', () => {
       <UnlockAnimation achievement={legendaryAchievement} onClose={() => {}} />,
     );
     act(() => jest.advanceTimersByTime(100));
-    const sparkles = container.querySelectorAll('.animate-ping');
+    const sparkles = container.querySelectorAll(
+      '[class~="motion-safe:animate-ping"]',
+    );
     expect(sparkles.length).toBe(0);
   });
 
@@ -150,7 +154,9 @@ describe('UnlockAnimation — sparkles', () => {
       <UnlockAnimation achievement={commonAchievement} onClose={() => {}} />,
     );
     act(() => jest.advanceTimersByTime(100));
-    const sparkles = container.querySelectorAll('.animate-ping');
+    const sparkles = container.querySelectorAll(
+      '[class~="motion-safe:animate-ping"]',
+    );
     expect(sparkles.length).toBe(0);
   });
 });

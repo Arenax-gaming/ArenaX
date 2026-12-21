@@ -448,7 +448,7 @@ export function RegistrationForm({
             className="flex-1 gap-2"
           >
             {form.formState.isSubmitting && (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
             )}
             {form.formState.isSubmitting ? "Registering..." : "Confirm Registration"}
           </Button>

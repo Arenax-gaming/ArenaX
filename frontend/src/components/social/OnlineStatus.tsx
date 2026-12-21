@@ -46,7 +46,7 @@ export function OnlineStatus({
           "rounded-full",
           statusSizeClasses[size],
           config.color,
-          status === "online" && "animate-pulse",
+          status === "online" && "motion-safe:animate-pulse",
           "shadow-sm"
         )}
       />

@@ -505,7 +505,7 @@ export default function PartyPage() {
                         >
                           {isJoining ? (
                             <>
-                              <Loader className="h-3.5 w-3.5 animate-spin" />
+                              <Loader className="h-3.5 w-3.5 motion-safe:animate-spin" />
                               Joining…
                             </>
                           ) : (
