@@ -14,9 +14,14 @@
 //! every storage write made in it, keeping tournament and hook state
 //! consistent. Tournaments without a hook skip the call (default no-op).
 
-use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, token, Address, Bytes, Env, IntoVal, Map, Symbol,
+    TryFromVal, Val, Vec,
+};
 
+mod nft_gate;
 mod types;
+pub use nft_gate::NftGateError;
 pub use types::EntryFeeTier;
 
 /// Client for tournament hook contracts. Mirrors the interface defined in
@@ -63,6 +68,8 @@ pub struct CommunityTournament {
     pub approval_status: TournamentApprovalStatus,
     pub is_sponsored: bool,
     pub telemetry_hash: Bytes,
+    /// Optional NFT collection required for registration.
+    pub nft_contract: Option<Address>,
 }
 
 #[contracttype]
@@ -138,6 +145,7 @@ impl SponsoredTournamentContract {
             approval_status: TournamentApprovalStatus::Pending,
             is_sponsored,
             telemetry_hash,
+            nft_contract: None,
         };
 
         env.storage()
@@ -174,10 +182,33 @@ impl SponsoredTournamentContract {
     }
 
     pub fn get_tournament(env: Env, tournament_id: u64) -> CommunityTournament {
-        env.storage()
+        let mut stored: Map<Symbol, Val> = env
+            .storage()
             .persistent()
             .get(&DataKey::Tournament(tournament_id))
-            .expect("tournament not found")
+            .expect("tournament not found");
+        // Tournaments created before NFT gating have no stored field.
+        let field = Symbol::new(&env, "nft_contract");
+        if !stored.contains_key(field.clone()) {
+            stored.set(field, Option::<Address>::None.into_val(&env));
+        }
+        let stored: Val = stored.into_val(&env);
+        CommunityTournament::try_from_val(&env, &stored).expect("invalid tournament data")
+    }
+
+    /// Configure or clear the NFT gate before the first registration.
+    pub fn set_nft_contract(env: Env, tournament_id: u64, nft_contract: Option<Address>) {
+        let mut tournament = Self::get_tournament(env.clone(), tournament_id);
+        tournament.organizer.require_auth();
+        Self::require_phase(&env, tournament_id, TournamentPhase::Registration);
+        assert!(
+            Self::get_participants(env.clone(), tournament_id).is_empty(),
+            "nft gate locked"
+        );
+        tournament.nft_contract = nft_contract;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Tournament(tournament_id), &tournament);
     }
 
     /// Attach a lifecycle hook contract. Organizer only, during registration.
@@ -301,6 +332,7 @@ impl SponsoredTournamentContract {
     /// `not_whitelisted`. The submitted `fee_amount` must match the
     /// tournament's configured entry fee tier or registration panics with
     /// `fee_mismatch` (#1540). On success emits `fee_tier_validated`.
+    /// NFT-gated tournaments also require a positive balance and emit `nft_gate_passed`.
     pub fn register_player(env: Env, tournament_id: u64, player: Address, fee_amount: i128) {
         player.require_auth();
 
@@ -325,6 +357,10 @@ impl SponsoredTournamentContract {
         if participants.contains(&player) {
             panic!("already registered");
         }
+        if let Some(nft_contract) = &tournament.nft_contract {
+            nft_gate::require_holder(&env, nft_contract, &player);
+        }
+
         participants.push_back(player.clone());
         env.storage()
             .persistent()
@@ -337,6 +373,14 @@ impl SponsoredTournamentContract {
 
         if let Some(hook) = Self::get_tournament_hook(env.clone(), tournament_id) {
             TournamentHookClient::new(&env, &hook).on_register(&tournament_id, &player);
+        }
+
+        if tournament.nft_contract.is_some() {
+            nft_gate::NftGatePassed {
+                tournament_id,
+                player,
+            }
+            .publish(&env);
         }
     }
 
