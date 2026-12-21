@@ -14,12 +14,14 @@
  */
 
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Bell, Check, CheckCheck, Loader2, ChevronDown } from 'lucide-react';
+import { Bell, Check, CheckCheck, ChevronDown, Loader2, X } from 'lucide-react';
+import { motion } from 'framer-motion';
 import { formatDistanceToNow } from 'date-fns';
 import {
   useNotifications,
   AppNotification,
 } from '@/hooks/useNotifications';
+import { useSwipeGesture } from '@/hooks/useSwipeGesture';
 import { useRespondToCoOrganiserInvite } from '@/hooks/useTournaments';
 
 // ─── Emoji icon per notification type ────────────────────────────────────────
@@ -81,18 +83,58 @@ function CoOrganiserInviteActions({
 function NotificationItem({
   notification: n,
   onMarkRead,
+  onDismiss,
 }: {
   notification: AppNotification;
   onMarkRead: (id: string) => void;
+  onDismiss: (id: string) => Promise<void>;
 }) {
+  const [isDismissing, setIsDismissing] = useState(false);
+  const [dismissFailed, setDismissFailed] = useState(false);
+  const dismissStartedRef = useRef(false);
   const timeAgo = formatDistanceToNow(new Date(n.createdAt), {
     addSuffix: true,
   });
 
+  const startDismiss = useCallback(() => {
+    if (isDismissing || dismissStartedRef.current) return;
+    setDismissFailed(false);
+    setIsDismissing(true);
+  }, [isDismissing]);
+
+  const completeDismiss = useCallback(async () => {
+    if (!isDismissing || dismissStartedRef.current) return;
+    dismissStartedRef.current = true;
+    try {
+      await onDismiss(n.id);
+    } catch {
+      dismissStartedRef.current = false;
+      setIsDismissing(false);
+      setDismissFailed(true);
+    }
+  }, [isDismissing, n.id, onDismiss]);
+
+  const swipe = useSwipeGesture({
+    threshold: 60,
+    enabled: !isDismissing,
+    onSwipeLeft: startDismiss,
+  });
+
   return (
-    <li
+    <motion.li
+      onTouchStart={swipe.handleTouchStart}
+      onTouchMove={swipe.handleTouchMove}
+      onTouchEnd={swipe.handleTouchEnd}
+      onAnimationComplete={completeDismiss}
+      initial={false}
+      animate={
+        isDismissing
+          ? { x: '-100vw', opacity: 0, height: 0, paddingTop: 0, paddingBottom: 0 }
+          : { x: 0, opacity: 1, height: 'auto', paddingTop: 12, paddingBottom: 12 }
+      }
+      transition={{ duration: 0.24, ease: 'easeIn' }}
       className={[
-        'flex items-start gap-3 px-4 py-3 text-sm transition-colors',
+        'flex items-start gap-3 overflow-hidden px-4 py-3 text-sm transition-colors touch-pan-y',
         n.read ? 'opacity-60' : 'bg-accent/5',
       ].join(' ')}
     >
@@ -114,6 +156,7 @@ function NotificationItem({
       {/* Mark-read button */}
       {!n.read && (
         <button
+          type="button"
           onClick={() => onMarkRead(n.id)}
           aria-label={`Mark "${n.title}" as read`}
           className="mt-0.5 flex-shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -121,7 +164,22 @@ function NotificationItem({
           <Check className="h-3.5 w-3.5" />
         </button>
       )}
-    </li>
+
+      <button
+        type="button"
+        onClick={startDismiss}
+        disabled={isDismissing}
+        aria-label={`Dismiss "${n.title}"`}
+        className="mt-0.5 flex-shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      {dismissFailed && (
+        <span className="sr-only" role="alert">
+          Failed to dismiss notification. Please try again.
+        </span>
+      )}
+    </motion.li>
   );
 }
 
@@ -144,6 +202,7 @@ export function NotificationCentre({ className }: NotificationCentreProps) {
     hasNextPage,
     fetchNextPage,
     markRead,
+    dismissNotification,
     markAllRead,
   } = useNotifications();
 
@@ -253,6 +312,7 @@ export function NotificationCentre({ className }: NotificationCentreProps) {
                   key={n.id}
                   notification={n}
                   onMarkRead={markRead}
+                  onDismiss={dismissNotification}
                 />
               ))
             )}
