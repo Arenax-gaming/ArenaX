@@ -16,6 +16,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { CommunityFeed } from "@/components/social";
 import { CommunityLeaderboard } from "@/components/community/CommunityLeaderboard";
+import { CommunityChat } from "@/components/community/CommunityChat";
 import { SponsorBrands } from "@/components/sponsors/SponsorBrands";
 import { currentUser } from "@/data/user";
 import type { CommunityPost } from "@/types/social";
@@ -192,6 +193,8 @@ export default function CommunityPage() {
 
         {/* Sidebar */}
         <div className="space-y-6">
+          <CommunityChat />
+
           {/* Community Stats */}
           <Card>
             <CardHeader className="pb-3">
