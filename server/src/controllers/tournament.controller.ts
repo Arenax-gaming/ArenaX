@@ -1,6 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import { TournamentService } from '../services/tournament.service';
-import { TournamentFormat, TournamentStatus } from '@prisma/client';
+import { TournamentFormat } from '@prisma/client';
+import { z } from 'zod';
+import { listTournamentsQuery } from '../schemas/query.schemas';
 
 const tournamentService = new TournamentService();
 
@@ -86,22 +88,9 @@ export class TournamentController {
    */
   async listTournaments(req: Request, res: Response, next: NextFunction) {
     try {
-      const { status, gameId, format, page, limit } = req.query;
+      const { status, gameId, format, page, limit } = req.query as unknown as z.infer<typeof listTournamentsQuery>;
 
-      const filters: any = {
-        page: page ? parseInt(page as string) : 1,
-        limit: limit ? parseInt(limit as string) : 20,
-      };
-
-      if (status) {
-        filters.status = status as TournamentStatus;
-      }
-      if (gameId) {
-        filters.gameId = gameId as string;
-      }
-      if (format) {
-        filters.format = format as TournamentFormat;
-      }
+      const filters = { status, gameId, format, page, limit };
 
       const result = await tournamentService.listTournaments(filters);
 

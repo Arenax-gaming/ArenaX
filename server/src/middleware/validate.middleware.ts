@@ -182,6 +182,9 @@ export function validateDateRangeTimezone(req: Request, res: Response, next: Nex
  * Express middleware that validates request body, query, params, and/or headers
  * against Zod schemas.
  *
+ * Query params are replaced with their parsed values, so string input is
+ * coerced to the types declared in the `query` schema.
+ *
  * Usage:
  * ```ts
  * router.post('/users', validate({ body: createUserSchema }), handler);
@@ -202,6 +205,10 @@ export function validate(schemas: ValidationSchemas, options: ValidationOptions 
       } else if (options.stripUnknown) {
         // Replace request data with parsed data (strips unknown keys)
         (req[target as keyof Request] as Record<string, unknown>) = result.data;
+      } else if (target === 'query') {
+        // Query params always arrive as strings, so hand the coerced values and
+        // defaults to the handler while keeping keys the schema doesn't know.
+        (req as { query: unknown }).query = { ...input, ...result.data };
       }
     }
 
@@ -213,13 +220,6 @@ export function validate(schemas: ValidationSchemas, options: ValidationOptions 
         details: errors,
       });
       return;
-    }
-
-    // Update req.query to the parsed value if stripUnknown is active
-    // Note: req.query is read-only in Express types, but we cast through any
-    if (options.stripUnknown && schemas.query) {
-      const parsed = schemas.query.parse(req.query);
-      (req as any).query = parsed;
     }
 
     next();

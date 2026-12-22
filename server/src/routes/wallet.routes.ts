@@ -14,6 +14,8 @@ import {
 } from '../controllers/wallet.controller';
 import { authenticateJWT, requireEmailVerified, restrictTo } from '../middleware/auth.middleware';
 import { paymentRateLimiter, publicRateLimiter } from '../middleware/rate-limit.middleware';
+import { validate } from '../middleware/validate.middleware';
+import { walletTransactionsQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
@@ -35,7 +37,7 @@ router.use(authenticateJWT);
 // Browsing / read-only endpoints (accessible to unverified users to browse)
 router.get('/me', publicRateLimiter, getMyWallet);
 router.get('/ledger', publicRateLimiter, getLedger);
-router.get('/transactions', publicRateLimiter, getTransactions);
+router.get('/transactions', publicRateLimiter, validate({ query: walletTransactionsQuery }), getTransactions);
 
 // Wallet operations (blocked for unverified users)
 router.post('/me/recovery/challenges', requireEmailVerified, walletRecoveryLimiter, createRecoveryChallenge);
