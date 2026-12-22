@@ -2,6 +2,7 @@ import { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { achievementService } from '../services/achievement.service';
 import { HttpError } from '../utils/http-error';
+import { listAchievementsQuery } from '../schemas/query.schemas';
 
 const progressBodySchema = z
     .object({
@@ -34,7 +35,8 @@ const parseBody = <T>(schema: z.ZodSchema<T>, body: unknown): T => {
 
 export const listAchievements = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        const includeHidden = req.query.includeHidden === 'true' && req.user?.role === 'ADMIN';
+        const query = req.query as unknown as z.infer<typeof listAchievementsQuery>;
+        const includeHidden = query.includeHidden === true && req.user?.role === 'ADMIN';
         const achievements = await achievementService.listAchievements({ includeHidden });
         res.status(200).json({ achievements });
     } catch (error) {

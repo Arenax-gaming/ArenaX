@@ -45,6 +45,18 @@ import requireConfirmationForBulk from '../middleware/confirm.middleware';
 import { requireSuperAdmin } from '../middleware/authorization.middleware';
 import { impersonateUser } from '../controllers/auth.controller';
 import { adminRateLimiter } from '../middleware/rate-limit.middleware';
+import { validate } from '../middleware/validate.middleware';
+import {
+    complianceReportQuery,
+    disputeEvidenceQuery,
+    exportAuditLogsQuery,
+    listAuditLogsQuery,
+    listKycReviewsQuery,
+    listRefundsQuery,
+    listUsersQuery,
+    replayAuditEventsQuery,
+    searchAuditLogsQuery,
+} from '../schemas/query.schemas';
 
 const router: Router = Router();
 
@@ -62,7 +74,7 @@ router.post('/confirmations', authenticateJWT, restrictToScope('admin:write'), (
     res.status(200).json({ token: info.token, expiresAt: info.expiresAt })
 })
 // User management
-router.get('/users', listUsers);
+router.get('/users', validate({ query: listUsersQuery }), listUsers);
 router.post('/users/bulk', restrictToScope('USERS:WRITE'), requireConfirmationForBulk(10), bulkUserOperation);
 router.post('/users/:id/ban', restrictToScope('USERS:WRITE'), banUnbanUser);
 
@@ -82,27 +94,27 @@ router.get('/disputes', listDisputes);
 router.post('/disputes/bulk-close', restrictToScope('DISPUTES:WRITE'), bulkCloseDisputes);
 router.post('/disputes/:id/resolve', resolveDispute);
 // Signed, time-limited access to private dispute evidence (#1570)
-router.get('/disputes/:id/evidence-url', getDisputeEvidenceSignedUrl);
+router.get('/disputes/:id/evidence-url', validate({ query: disputeEvidenceQuery }), getDisputeEvidenceSignedUrl);
 
 // ── Audit Trail ──────────────────────────────────────────────────────────────
-router.get('/audit-logs', listAuditLogs);               // backward-compat
-router.get('/audit/search', searchAuditLogs);           // advanced search
-router.get('/audit/export', exportAuditLogs);           // CSV / JSON export
+router.get('/audit-logs', validate({ query: listAuditLogsQuery }), listAuditLogs);               // backward-compat
+router.get('/audit/search', validate({ query: searchAuditLogsQuery }), searchAuditLogs);           // advanced search
+router.get('/audit/export', validate({ query: exportAuditLogsQuery }), exportAuditLogs);           // CSV / JSON export
 router.get('/audit/verify', verifyAuditIntegrity);      // chain integrity check
-router.get('/audit/replay', replayAuditEvents);         // event replay
-router.get('/audit/compliance-report', auditComplianceReport);
+router.get('/audit/replay', validate({ query: replayAuditEventsQuery }), replayAuditEvents);         // event replay
+router.get('/audit/compliance-report', validate({ query: complianceReportQuery }), auditComplianceReport);
 router.post('/audit/anchor', anchorAuditLogs);          // blockchain anchoring
 router.post('/audit/redact/:userId', redactUserAuditData); // GDPR right-to-forget
 
 router.post('/payments/:id/replay', replayPayment);
 
 // KYC Management
-router.get('/kyc', listKycReviews);
+router.get('/kyc', validate({ query: listKycReviewsQuery }), listKycReviews);
 router.get('/kyc/:id', getKycReview);
 router.post('/kyc/:id/process', processKycReview);
 
 // Refund Management
-router.get('/refunds', listRefundRequests);
+router.get('/refunds', validate({ query: listRefundsQuery }, { stripUnknown: true }), listRefundRequests);
 router.patch('/refunds/:id/status', updateRefundStatus);
 router.post('/refunds', createRefundRequest);
 

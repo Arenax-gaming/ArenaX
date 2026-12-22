@@ -1,12 +1,15 @@
 import { Request, Response } from 'express';
 import { notificationService } from '../services/notification.service';
+import { z } from 'zod';
+import { listNotificationsQuery } from '../schemas/query.schemas';
 
 /** GET /api/v1/notifications */
 export const getNotifications = async (req: Request, res: Response) => {
   const userId = req.user?.id;
   if (!userId) return res.status(401).json({ error: 'Unauthenticated' });
+  const { unreadOnly } = req.query as unknown as z.infer<typeof listNotificationsQuery>;
   const filter = {
-    read: req.query.unreadOnly === 'true' ? false : undefined,
+    read: unreadOnly ? false : undefined,
   };
   const notifs = await notificationService.getNotifications(userId, filter);
   res.json(notifs);

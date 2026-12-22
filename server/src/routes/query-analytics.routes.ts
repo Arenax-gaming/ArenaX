@@ -4,6 +4,9 @@ import { analyzeQuery, getRecommendedIndexes } from '../services/query-optimizer
 import { getAnalyticsSnapshot, resetAnalytics } from '../services/query-analytics.service';
 import { getCacheStats, clearAllCache } from '../services/query-cache.service';
 import { logger } from '../services/logger.service';
+import { z } from 'zod';
+import { validate } from '../middleware/validate.middleware';
+import { slowQueriesQuery } from '../schemas/query.schemas';
 
 const router = Router();
 
@@ -12,9 +15,8 @@ router.get('/analytics', (_req: Request, res: Response) => {
   res.json({ success: true, data: snapshot });
 });
 
-router.get('/slow-queries', (req: Request, res: Response) => {
-  const limit = Math.min(parseInt(req.query.limit as string) || 50, 200);
-  const offset = parseInt(req.query.offset as string) || 0;
+router.get('/slow-queries', validate({ query: slowQueriesQuery }), (req: Request, res: Response) => {
+  const { limit, offset } = req.query as unknown as z.infer<typeof slowQueriesQuery>;
   const queries = getSlowQueries(limit, offset);
   const stats = getSlowQueryStats();
   res.json({ success: true, data: { queries, stats, limit, offset } });

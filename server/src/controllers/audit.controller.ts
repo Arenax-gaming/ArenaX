@@ -1,16 +1,23 @@
 import { Request, Response } from 'express';
 import { AuditService } from '../services/audit.service';
 import { auditAnchorService } from '../services/audit-anchor.service';
+import { z } from 'zod';
+import {
+    complianceReportQuery,
+    exportAuditLogsQuery,
+    replayAuditEventsQuery,
+    searchAuditLogsQuery,
+} from '../schemas/query.schemas';
 
 export const searchAuditLogs = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { userId, action, targetType, targetId, correlationId, from, to, limit, offset } = req.query as Record<string, string>;
+        const { userId, action, targetType, targetId, correlationId, from, to, limit, offset } = req.query as unknown as z.infer<typeof searchAuditLogsQuery>;
         const result = await AuditService.search({
             userId, action, targetType, targetId, correlationId,
-            fromDate: from ? new Date(from) : undefined,
-            toDate:   to   ? new Date(to)   : undefined,
-            limit:    limit  ? parseInt(limit, 10)  : 50,
-            offset:   offset ? parseInt(offset, 10) : 0,
+            fromDate: from,
+            toDate: to,
+            limit,
+            offset,
         });
         res.json(result);
     } catch (err) {
@@ -20,12 +27,11 @@ export const searchAuditLogs = async (req: Request, res: Response): Promise<void
 
 export const exportAuditLogs = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { format = 'json', from, to, userId, action, targetType, targetId } = req.query as Record<string, string>;
-        const fmt = format === 'csv' ? 'csv' : 'json';
+        const { format: fmt, from, to, userId, action, targetType, targetId } = req.query as unknown as z.infer<typeof exportAuditLogsQuery>;
         const data = await AuditService.exportLogs({
             format: fmt, userId, action, targetType, targetId,
-            fromDate: from ? new Date(from) : undefined,
-            toDate:   to   ? new Date(to)   : undefined,
+            fromDate: from,
+            toDate: to,
         });
         const mime = fmt === 'csv' ? 'text/csv' : 'application/json';
         res.setHeader('Content-Type', mime);
@@ -47,11 +53,7 @@ export const verifyAuditIntegrity = async (_req: Request, res: Response): Promis
 
 export const replayAuditEvents = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { targetType, targetId } = req.query as Record<string, string>;
-        if (!targetType || !targetId) {
-            res.status(400).json({ error: 'targetType and targetId are required' });
-            return;
-        }
+        const { targetType, targetId } = req.query as unknown as z.infer<typeof replayAuditEventsQuery>;
         const result = await AuditService.replayEvents(targetType, targetId);
         res.json(result);
     } catch (err) {
@@ -61,9 +63,9 @@ export const replayAuditEvents = async (req: Request, res: Response): Promise<vo
 
 export const auditComplianceReport = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { from, to } = req.query as Record<string, string>;
-        const fromDate = from ? new Date(from) : new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
-        const toDate   = to   ? new Date(to)   : new Date();
+        const { from, to } = req.query as unknown as z.infer<typeof complianceReportQuery>;
+        const fromDate = from ?? new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+        const toDate   = to   ?? new Date();
         const report = await AuditService.complianceReport(fromDate, toDate);
         res.json(report);
     } catch (err) {

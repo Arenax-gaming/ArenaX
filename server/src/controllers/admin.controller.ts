@@ -8,6 +8,8 @@ import { confirmationService } from '../services/confirmation.service';
 import { MaintenanceService } from '../services/maintenance.service';
 import { extractAssetKey, generateSignedAssetUrl } from '../services/storage.service';
 import { logger } from '../services/logger.service';
+import { z } from 'zod';
+import { listUsersQuery } from '../schemas/query.schemas';
 
 const matchService = new MatchService();
 const adminService: AdminService = createAdminService();
@@ -204,15 +206,9 @@ export const getAdminStatus = (req: Request, res: Response): void => {
 
 export const listUsers = async (req: Request, res: Response): Promise<void> => {
     try {
-        const filters = {
-            role: req.query.role as string | undefined,
-            status: req.query.status as any,
-            search: req.query.search as string | undefined,
-            limit: req.query.limit ? parseInt(req.query.limit as string, 10) : undefined,
-            offset: req.query.offset ? parseInt(req.query.offset as string, 10) : undefined,
-        };
+        const { role, status, search, limit, offset } = req.query as unknown as z.infer<typeof listUsersQuery>;
 
-        const result = await adminService.getUserList(filters as any);
+        const result = await adminService.getUserList({ role, status, search, limit, offset });
 
         res.status(200).json(result);
     } catch (error) {

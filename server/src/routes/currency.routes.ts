@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { listCurrencies, getRates, convertCurrency } from '../controllers/currency.controller';
+import { validate } from '../middleware/validate.middleware';
+import { convertCurrencyQuery, currencyRatesQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
@@ -7,9 +9,9 @@ const router: Router = Router();
 router.get('/', listCurrencies);
 
 // Exchange rates for a base currency.
-router.get('/rates', getRates);
+router.get('/rates', validate({ query: currencyRatesQuery }), getRates);
 
 // Convert an amount between two currencies.
-router.get('/convert', convertCurrency);
+router.get('/convert', validate({ query: convertCurrencyQuery }), convertCurrency);
 
 export default router;
