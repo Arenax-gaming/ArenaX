@@ -499,6 +499,20 @@ pub struct OracleSourceQuote {
     pub timestamp: u64,
 }
 
+/// Instance-storage keys for the swap staleness guard (#1662).
+///
+/// Kept separate from `DataKey`, which is already at the 50-variant
+/// `contracttype` cap.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OracleGuardKey {
+    /// Maximum age, in ledgers, of the last oracle update for swaps to be
+    /// allowed. `0` or unset disables the check.
+    MaxPriceAgeLedgers,
+    /// Ledger sequence of the last accepted oracle price update.
+    LastOracleUpdate,
+}
+
 /// Aggregate statistics across all oracle price-feed activity.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

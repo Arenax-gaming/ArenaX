@@ -2394,6 +2394,7 @@ impl VirtualEconomyContract {
         env.storage()
             .instance()
             .set(&DataKey::OracleAnalytics, &analytics);
+        Self::record_oracle_update(&env);
 
         events::emit_oracle_price_updated(&env, &asset_pair, price, now, false);
         Ok(())
@@ -2434,6 +2435,8 @@ impl VirtualEconomyContract {
             &DataKey::OracleLastFallbackPrice(asset_pair.clone()),
             &(price, now),
         );
+
+        Self::record_oracle_update(&env);
 
         events::emit_oracle_price_updated(&env, &asset_pair, price, now, true);
         Ok(())
@@ -2518,6 +2521,7 @@ impl VirtualEconomyContract {
         env.storage()
             .instance()
             .set(&DataKey::OracleAnalytics, &analytics);
+        Self::record_oracle_update(&env);
         events::emit_oracle_price_updated(&env, &asset_pair, price, now, false);
         Ok(())
     }
@@ -2695,6 +2699,56 @@ impl VirtualEconomyContract {
             .persistent()
             .set(&DataKey::OraclePairConfig(asset_pair), &new_config);
         Ok(())
+    }
+
+    /// Set how many ledgers old the last oracle update may be before swaps
+    /// are rejected (#1662). Admin only; `0` disables the check.
+    pub fn set_max_price_age_ledgers(
+        env: Env,
+        max_price_age_ledgers: u32,
+    ) -> Result<(), VirtualEconomyError> {
+        Self::require_admin(&env)?;
+        env.storage()
+            .instance()
+            .set(&OracleGuardKey::MaxPriceAgeLedgers, &max_price_age_ledgers);
+        Ok(())
+    }
+
+    /// Maximum oracle price age for swaps, in ledgers. `0` means disabled.
+    pub fn get_max_price_age_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&OracleGuardKey::MaxPriceAgeLedgers)
+            .unwrap_or(0)
+    }
+
+    /// Ledger sequence of the last accepted oracle price update on any asset
+    /// pair, or `0` if there has been none.
+    pub fn get_last_oracle_update(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&OracleGuardKey::LastOracleUpdate)
+            .unwrap_or(0)
+    }
+
+    /// Return whether the oracle is too stale for swaps, emitting
+    /// `ORACLE_STALENESS_DETECTED` if so.
+    ///
+    /// Soroban discards events from a failed invocation, so the event emitted
+    /// by a rejected `swap` only shows up in diagnostics. Calling this
+    /// directly succeeds, and so puts the event on the ledger for monitoring.
+    pub fn check_oracle_staleness(env: Env) -> bool {
+        let last_update = Self::get_last_oracle_update(env.clone());
+        let current_ledger = env.ledger().sequence();
+        let stale = OracleManager::is_price_stale(
+            current_ledger,
+            last_update,
+            Self::get_max_price_age_ledgers(env.clone()),
+        );
+        if stale {
+            events::emit_oracle_staleness_detected(&env, last_update, current_ledger);
+        }
+        stale
     }
 
     // -------------------------------------------------------------------------
@@ -3452,6 +3506,13 @@ impl VirtualEconomyContract {
         OracleManager::median_price(&mut fresh[..count])
     }
 
+    /// Record the current ledger as the last oracle price update (#1662).
+    fn record_oracle_update(env: &Env) {
+        env.storage()
+            .instance()
+            .set(&OracleGuardKey::LastOracleUpdate, &env.ledger().sequence());
+    }
+
     fn get_oracle_config(env: &Env) -> Result<OracleConfig, VirtualEconomyError> {
         env.storage()
             .instance()
@@ -3545,6 +3606,8 @@ impl VirtualEconomyContract {
     /// - `InvalidAmount` for a non-positive input or a zero slippage floor.
     /// - `SlippageExceeded` if the output would be below `min_amount_out`.
     /// - `InsufficientLiquidity` if the pool cannot support the trade.
+    /// - `OraclePriceStale` if the last oracle update is older than
+    ///   `max_price_age_ledgers` (#1662).
     pub fn swap(
         env: Env,
         trader: Address,
@@ -3554,6 +3617,9 @@ impl VirtualEconomyContract {
     ) -> Result<SwapResult, VirtualEconomyError> {
         trader.require_auth();
         Self::require_amm_not_paused(&env)?;
+        if Self::check_oracle_staleness(env.clone()) {
+            return Err(VirtualEconomyError::OraclePriceStale);
+        }
         AmmManager::swap(&env, a_to_b, amount_in, min_amount_out)
     }
 

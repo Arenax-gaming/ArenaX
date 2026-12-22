@@ -403,6 +403,12 @@ pub struct OraclePairRegistered {
     pub update_interval: u64,
 }
 
+#[contractevent(topics = ["ArenaXVirtualEconomy_v1", "ORACLE_STALENESS_DETECTED"])]
+pub struct OracleStalenessDetected {
+    pub last_update_ledger: u32,
+    pub current_ledger: u32,
+}
+
 pub fn emit_oracle_configured(
     env: &Env,
     primary_oracle: &Address,
@@ -460,6 +466,14 @@ pub fn emit_oracle_pair_registered(env: &Env, asset_pair: &BytesN<32>, update_in
     OraclePairRegistered {
         asset_pair: asset_pair.clone(),
         update_interval,
+    }
+    .publish(env);
+}
+
+pub fn emit_oracle_staleness_detected(env: &Env, last_update_ledger: u32, current_ledger: u32) {
+    OracleStalenessDetected {
+        last_update_ledger,
+        current_ledger,
     }
     .publish(env);
 }
