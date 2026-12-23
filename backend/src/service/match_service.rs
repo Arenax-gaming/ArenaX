@@ -115,6 +115,43 @@ impl MatchService {
             tracing::warn!(%match_id, %error, "failed to publish match state event");
         }
     }
+    /// Enqueue a console match score report for async platform verification (#1399).
+    pub async fn enqueue_platform_verification(
+        &self,
+        queue: &crate::service::platform_links::PlatformVerificationQueue,
+        match_id: Uuid,
+        platform: crate::service::platform_links::Platform,
+        external_match_id: String,
+        reported: Vec<crate::service::platform_links::ReportedScore>,
+        now_secs: u64,
+    ) -> crate::service::platform_links::VerificationJob {
+        let job = queue
+            .enqueue(match_id, platform, external_match_id, reported, now_secs)
+            .await;
+        self.emit_match_state(match_id, "in_progress", "pending_verification")
+            .await;
+        job
+    }
+
+    /// Process an inbound platform webhook response for a pending match (#1399).
+    pub async fn apply_platform_verification_webhook(
+        &self,
+        queue: &crate::service::platform_links::PlatformVerificationQueue,
+        links: &[crate::service::platform_links::LinkedIdentity],
+        payload: crate::service::platform_links::PlatformWebhookPayload,
+    ) -> Result<crate::service::platform_links::PlatformVerificationStatus, crate::service::platform_links::PlatformError> {
+        let match_id = payload.match_id;
+        let status = queue.handle_webhook(links, payload).await?;
+        let next_state = match status {
+            crate::service::platform_links::PlatformVerificationStatus::Verified => "verified",
+            crate::service::platform_links::PlatformVerificationStatus::FlaggedForReview => "flagged_for_review",
+            crate::service::platform_links::PlatformVerificationStatus::EscalatedToAdmin => "escalated_to_admin",
+            crate::service::platform_links::PlatformVerificationStatus::PendingVerification => "pending_verification",
+        };
+        self.emit_match_state(match_id, "pending_verification", next_state)
+            .await;
+        Ok(status)
+    }
 
     pub fn with_reputation_service(mut self, reputation_service: ReputationService) -> Self {
         self.reputation_service = Some(Arc::new(reputation_service));
