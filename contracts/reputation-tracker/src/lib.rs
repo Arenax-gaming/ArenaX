@@ -6,6 +6,13 @@
 //! is allowed to increment or decrement a player's score; anyone can read it.
 //! Scores are clamped to `[0, MAX_REPUTATION]`.
 
+mod penalty;
+
+pub use penalty::{
+    PenaltyRecord, MULTIPLIER_1X, MULTIPLIER_1_5X, MULTIPLIER_2X, MULTIPLIER_SCALE,
+    PENALTY_RESET_WINDOW_SECS,
+};
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
 };
@@ -140,6 +147,11 @@ impl ReputationTracker {
             .unwrap_or(INITIAL_REPUTATION)
     }
 
+    /// Retrieve the cumulative penalty record for `player`, if any.
+    pub fn get_penalty_record(env: Env, player: Address) -> Option<PenaltyRecord> {
+        penalty::get_record(&env, &player)
+    }
+
     pub fn increment(
         env: Env,
         player: Address,
@@ -155,7 +167,21 @@ impl ReputationTracker {
         amount: i128,
         reason: Symbol,
     ) -> Result<i128, ReputationError> {
-        Self::apply(&env, player, -amount, reason)
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        admin.require_auth();
+
+        if amount <= 0 || amount > MAX_REPUTATION {
+            return Err(ReputationError::InvalidAmount);
+        }
+
+        let (final_penalty, _multiplier, _count) =
+            penalty::apply_progressive_penalty(&env, &player, amount);
+
+        Self::apply_unchecked(&env, player, -final_penalty, reason)
     }
 
     fn apply(
@@ -175,6 +201,15 @@ impl ReputationTracker {
             return Err(ReputationError::InvalidAmount);
         }
 
+        Self::apply_unchecked(env, player, delta, reason)
+    }
+
+    fn apply_unchecked(
+        env: &Env,
+        player: Address,
+        delta: i128,
+        reason: Symbol,
+    ) -> Result<i128, ReputationError> {
         let current = Self::get_reputation(env.clone(), player.clone());
         let updated = (current + delta).clamp(0, MAX_REPUTATION);
         env.storage()
@@ -190,7 +225,7 @@ impl ReputationTracker {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
 
     fn setup() -> (Env, ReputationTrackerClient<'static>) {
         let env = Env::default();
@@ -220,6 +255,10 @@ mod test {
         let player = Address::generate(&env);
         assert_eq!(
             client.try_increment(&player, &0, &symbol_short!("fair")),
+            Err(Ok(ReputationError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_decrement(&player, &0, &symbol_short!("cheat")),
             Err(Ok(ReputationError::InvalidAmount))
         );
     }
@@ -258,5 +297,40 @@ mod test {
             client.try_attest_position(&non_oracle, &player, &1, &1, &999),
             Err(Ok(ReputationError::Unauthorized))
         );
+    }
+
+    #[test]
+    fn progressive_penalty_escalation_and_90_day_reset() {
+        let (env, client) = setup();
+        let player = Address::generate(&env);
+
+        // Raise balance so all penalties are clearly observable without clamping.
+        client.increment(&player, &200, &symbol_short!("seed"));
+        assert_eq!(client.get_reputation(&player), 300);
+
+        // 1st penalty: 1x -> 20
+        assert_eq!(client.decrement(&player, &20, &symbol_short!("pen1")), 280);
+        assert_eq!(client.get_penalty_record(&player).unwrap().count, 1);
+
+        // 2nd penalty within 90 days: 1.5x -> 30
+        env.ledger().set_timestamp(env.ledger().timestamp() + 100);
+        assert_eq!(client.decrement(&player, &20, &symbol_short!("pen2")), 250);
+        assert_eq!(client.get_penalty_record(&player).unwrap().count, 2);
+
+        // 3rd penalty within 90 days: 2x -> 40
+        env.ledger().set_timestamp(env.ledger().timestamp() + 100);
+        assert_eq!(client.decrement(&player, &20, &symbol_short!("pen3")), 210);
+        assert_eq!(client.get_penalty_record(&player).unwrap().count, 3);
+
+        // 4th penalty within 90 days: stays at 2x -> 40
+        env.ledger().set_timestamp(env.ledger().timestamp() + 100);
+        assert_eq!(client.decrement(&player, &20, &symbol_short!("pen4")), 170);
+        assert_eq!(client.get_penalty_record(&player).unwrap().count, 4);
+
+        // After 90 days of no penalties, count resets and multiplier returns to 1x -> 20
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + PENALTY_RESET_WINDOW_SECS);
+        assert_eq!(client.decrement(&player, &20, &symbol_short!("pen5")), 150);
+        assert_eq!(client.get_penalty_record(&player).unwrap().count, 1);
     }
 }
