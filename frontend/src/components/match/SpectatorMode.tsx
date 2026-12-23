@@ -659,7 +659,7 @@ export function SpectatorMode({
                 Live Event Feed
                 {isLive && isConnected && (
                   <span className="ml-auto flex h-2 w-2 rounded-full bg-emerald-400">
-                    <span className="h-2 w-2 animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="h-2 w-2 motion-safe:animate-ping rounded-full bg-emerald-400 opacity-75" />
                   </span>
                 )}
               </CardTitle>

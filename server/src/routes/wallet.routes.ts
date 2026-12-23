@@ -10,7 +10,9 @@ import {
     lockEscrow,
     releaseEscrow,
     rotateWalletEncryption,
-    slashEscrow
+    slashEscrow,
+    getWalletEvents,
+    recalculateBalanceAt,
 } from '../controllers/wallet.controller';
 import { authenticateJWT, requireEmailVerified, restrictTo } from '../middleware/auth.middleware';
 import { paymentRateLimiter, publicRateLimiter } from '../middleware/rate-limit.middleware';
@@ -36,6 +38,10 @@ router.use(authenticateJWT);
 router.get('/me', publicRateLimiter, getMyWallet);
 router.get('/ledger', publicRateLimiter, getLedger);
 router.get('/transactions', publicRateLimiter, getTransactions);
+router.get('/events', publicRateLimiter, getWalletEvents);
+
+// Admin reconciliation utility
+router.get('/admin/recalculate', restrictTo('ADMIN', 'SUPER_ADMIN'), recalculateBalanceAt);
 
 // Wallet operations (blocked for unverified users)
 router.post('/me/recovery/challenges', requireEmailVerified, walletRecoveryLimiter, createRecoveryChallenge);

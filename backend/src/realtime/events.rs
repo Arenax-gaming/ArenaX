@@ -151,6 +151,7 @@ pub mod channels {
     pub const MATCH_CHANNEL_PATTERN: &str = "match:*";
     pub const LEADERBOARD_CHANNEL_PATTERN: &str = "leaderboard:*";
     pub const CHAT_CHANNEL_PATTERN: &str = "chat:*";
+    pub const TOURNAMENT_CHANNEL_PATTERN: &str = "tournament:*";
     pub const MATCHMAKING_METRICS_CHANNEL: &str = "matchmaking:metrics";
 
     pub fn user_channel(user_id: Uuid) -> String {

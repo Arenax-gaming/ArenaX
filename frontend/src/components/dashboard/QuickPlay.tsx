@@ -48,7 +48,7 @@ function ActiveMatchCard({ match }: { match: MatchWithPlayers }) {
   const gameLabel = match.gameType ?? "Match";
 
   return (
-    <div className="flex items-center justify-between gap-3 p-3 rounded-lg border-2 border-primary/30 bg-primary/5 animate-pulse-slow">
+    <div className="flex items-center justify-between gap-3 p-3 rounded-lg border-2 border-primary/30 bg-primary/5 motion-safe:animate-pulse-slow">
       <div className="flex items-center gap-3 min-w-0">
         <Swords
           className="h-5 w-5 text-primary shrink-0"

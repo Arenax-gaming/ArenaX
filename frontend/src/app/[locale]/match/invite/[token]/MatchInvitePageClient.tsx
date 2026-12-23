@@ -130,7 +130,7 @@ export function MatchInvitePageClient() {
   if (authLoading || (user && state.phase === "loading")) {
     return (
       <div className="flex min-h-[60vh] items-center justify-center p-4">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" aria-hidden="true" />
+        <Loader2 className="h-8 w-8 motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
       </div>
     );
   }
@@ -230,7 +230,7 @@ export function MatchInvitePageClient() {
             disabled={responding}
             onClick={() => respond("accept")}
           >
-            {responding && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+            {responding && <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />}
             Accept
           </Button>
         </CardFooter>

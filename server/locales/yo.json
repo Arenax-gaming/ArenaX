@@ -2,5 +2,35 @@
   "errors.validation.required": "Aaye ni nilo",
   "errors.validation.invalid": "Ohun ti ko tọ",
   "errors.server.internal": "Aṣiṣe Nẹtiwọọ ọrọ",
-  "success.saved": "A fi pamọ"
+  "success.saved": "A fi pamọ",
+
+  "email.welcome.subject": "Ẹ káabọ sí ArenaX!",
+  "email.welcome.heading": "Ẹ káabọ sí ArenaX, {{username}}!",
+  "email.welcome.body": "A ti ṣẹda àti ìjẹrísí àkọọ́lẹ rẹ.",
+  "email.welcome.cta": "Bẹrẹ",
+
+  "email.match_invite.subject": "A pe ọ sí ìdíje {{gameName}}",
+  "email.match_invite.heading": "Ìpè sí Ìdíje",
+  "email.match_invite.body": "{{inviterName}} pe ọ láti darapọ̀ mọ́ ìdíje {{gameName}}.",
+  "email.match_invite.cta": "Gba Ìpè",
+
+  "email.tournament_result.subject": "Àbájáde Ìdíje {{tournamentName}}",
+  "email.tournament_result.heading": "Àbájáde Ìdíje",
+  "email.tournament_result.body": "Ìdíje {{tournamentName}} ti parí. Ipò rẹ: {{placement}}.",
+  "email.tournament_result.cta": "Wo Àbájáde Ní Kíkún",
+
+  "email.withdrawal.subject": "Yíyọ Owó rẹ Ti Jẹ Ìmúdájú",
+  "email.withdrawal.heading": "Ìmúdájú Yíyọ Owó",
+  "email.withdrawal.body": "A ti ṣe ìṣe owó {{amount}} {{currency}} sí àkọọ́lẹ rẹ.",
+  "email.withdrawal.cta": "Wo Ìṣòwò",
+
+  "email.2fa.subject": "Kóòdù Ìjẹ́rísí ArenaX Rẹ",
+  "email.2fa.heading": "Ìjẹ́rísí Ìgbésẹ Méjì",
+  "email.2fa.body": "Kóòdù ìjẹ́rísí rẹ ni: {{code}}. Yóò parí ní ìṣẹ́jú 10.",
+  "email.2fa.note": "Tí o kò bèère fún èyí, fojú fò ímèéìlì yìí.",
+
+  "email.data_export.subject": "Àwọn Dátà ArenaX Rẹ Ṣetán",
+  "email.data_export.heading": "Gbígba Dátà Jáde",
+  "email.data_export.body": "Àwọn dátà rẹ ṣetán fún gbígba. Atọ́kùn yìí yóò parí lẹ́yìn wákàtí 24.",
+  "email.data_export.cta": "Gba Dátà Rẹ Jáde"
 }

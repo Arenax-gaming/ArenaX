@@ -128,7 +128,7 @@ function DataTableInner<T extends Record<string, any>>({
   if (loading) {
     return (
       <div className="flex justify-center items-center py-12">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
+        <div className="motion-safe:animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
       </div>
     );
   }

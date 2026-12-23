@@ -122,7 +122,7 @@ export function PartyChat({ partyId, className }: PartyChatProps) {
 
       {status === "connecting" || status === "reconnecting" ? (
         <p className="mt-2 text-xs text-muted-foreground inline-flex items-center gap-1">
-          <Loader className="h-3 w-3 animate-spin" />
+          <Loader className="h-3 w-3 motion-safe:animate-spin" />
           Syncing messages…
         </p>
       ) : null}

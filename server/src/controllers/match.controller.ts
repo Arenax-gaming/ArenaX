@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { MatchService } from '../services/match.service';
+import { playerStatsService, PlayerStatInput } from '../services/player-stats.service';
 
 const matchService = new MatchService();
 
@@ -86,4 +87,30 @@ export const createMatch = async (req: Request, res: Response): Promise<void> =>
             res.status(500).json({ error: (error as Error).message });
         }
     }
+};
+
+export const batchUpdateStats = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const items: PlayerStatInput[] = req.body?.items;
+
+    if (!Array.isArray(items)) {
+      res.status(400).json({ error: 'items must be an array' });
+      return;
+    }
+
+    if (items.length === 0) {
+      res.status(400).json({ error: 'items array must not be empty' });
+      return;
+    }
+
+    if (items.length > 200) {
+      res.status(400).json({ error: 'Batch size cannot exceed 200 items' });
+      return;
+    }
+
+    const results = await playerStatsService.batchUpsert(items);
+    res.status(200).json({ results });
+  } catch (error) {
+    res.status(500).json({ error: (error as Error).message });
+  }
 };

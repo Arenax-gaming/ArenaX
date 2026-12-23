@@ -598,3 +598,320 @@ mod tests {
         assert!(adapt_telemetry("chess", &racing).is_err());
     }
 }
+
+/// Verification lifecycle for console match reports (#1399).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformVerificationStatus {
+    PendingVerification,
+    Verified,
+    FlaggedForReview,
+    EscalatedToAdmin,
+}
+
+/// Inbound webhook or API response payload from a console platform.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformWebhookPayload {
+    pub match_id: Uuid,
+    pub platform: Platform,
+    pub external_match_id: String,
+    pub confirmed: bool,
+    pub roster: Vec<RosterEntryPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RosterEntryPayload {
+    pub external_id: String,
+    pub score: i64,
+}
+
+/// Enqueued platform verification task with timeout deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationJob {
+    pub match_id: Uuid,
+    pub platform: Platform,
+    pub external_match_id: String,
+    pub reported: Vec<ReportedScore>,
+    pub status: PlatformVerificationStatus,
+    pub queued_at_secs: u64,
+    pub deadline_secs: u64,
+    pub review_reason: Option<String>,
+}
+
+/// Abstraction over external game platform APIs so tests can stub responses.
+#[async_trait::async_trait]
+pub trait PlatformVerifier: Send + Sync {
+    async fn fetch_match_result(
+        &self,
+        platform: Platform,
+        external_match_id: &str,
+    ) -> Result<PlatformWebhookPayload, String>;
+}
+
+/// In-memory async queue + state tracker for console verification jobs (#1399).
+pub struct PlatformVerificationQueue {
+    jobs: Mutex<std::collections::HashMap<Uuid, VerificationJob>>,
+    timeout_secs: u64,
+}
+
+impl PlatformVerificationQueue {
+    pub fn new(timeout_minutes: u64) -> Self {
+        Self {
+            jobs: Mutex::new(std::collections::HashMap::new()),
+            timeout_secs: timeout_minutes.saturating_mul(60),
+        }
+    }
+
+    /// Enqueue a match in `pending_verification` with a deadline `N` minutes out.
+    pub async fn enqueue(
+        &self,
+        match_id: Uuid,
+        platform: Platform,
+        external_match_id: String,
+        reported: Vec<ReportedScore>,
+        now_secs: u64,
+    ) -> VerificationJob {
+        let job = VerificationJob {
+            match_id,
+            platform,
+            external_match_id,
+            reported,
+            status: PlatformVerificationStatus::PendingVerification,
+            queued_at_secs: now_secs,
+            deadline_secs: now_secs.saturating_add(self.timeout_secs),
+            review_reason: None,
+        };
+        self.jobs.lock().await.insert(match_id, job.clone());
+        job
+    }
+
+    /// Apply a verified webhook/API payload against linked identities.
+    pub async fn handle_webhook(
+        &self,
+        links: &[LinkedIdentity],
+        payload: PlatformWebhookPayload,
+    ) -> Result<PlatformVerificationStatus, PlatformError> {
+        let mut jobs = self.jobs.lock().await;
+        let job = jobs
+            .get_mut(&payload.match_id)
+            .ok_or_else(|| PlatformError::Invalid("Unknown verification job".into()))?;
+
+        if !payload.confirmed {
+            job.status = PlatformVerificationStatus::FlaggedForReview;
+            job.review_reason = Some("Platform did not confirm match result".into());
+            return Ok(job.status);
+        }
+
+        let roster: Vec<RosterEntry> = payload
+            .roster
+            .into_iter()
+            .map(|r| RosterEntry {
+                external_id: r.external_id,
+                score: r.score,
+            })
+            .collect();
+
+        match verify_match(links, payload.platform, &roster, &job.reported) {
+            Ok(()) => {
+                job.status = PlatformVerificationStatus::Verified;
+                job.review_reason = None;
+            }
+            Err(err) => {
+                job.status = PlatformVerificationStatus::FlaggedForReview;
+                job.review_reason = Some(err.to_string());
+            }
+        }
+
+        Ok(job.status)
+    }
+
+    /// Poll a stubbed/external `PlatformVerifier` and transition the job state.
+    pub async fn poll_verifier(
+        &self,
+        links: &[LinkedIdentity],
+        match_id: Uuid,
+        verifier: &dyn PlatformVerifier,
+    ) -> Result<PlatformVerificationStatus, PlatformError> {
+        let (platform, external_match_id) = {
+            let jobs = self.jobs.lock().await;
+            let job = jobs
+                .get(&match_id)
+                .ok_or_else(|| PlatformError::Invalid("Unknown verification job".into()))?;
+            (job.platform, job.external_match_id.clone())
+        };
+
+        let payload = verifier
+            .fetch_match_result(platform, &external_match_id)
+            .await
+            .map_err(PlatformError::Invalid)?;
+
+        self.handle_webhook(links, payload).await
+    }
+
+    /// Escalate any still-pending jobs past `deadline_secs` to admin review.
+    pub async fn escalate_expired(&self, now_secs: u64) -> Vec<Uuid> {
+        let mut jobs = self.jobs.lock().await;
+        let mut escalated = Vec::new();
+        for (match_id, job) in jobs.iter_mut() {
+            if job.status == PlatformVerificationStatus::PendingVerification
+                && now_secs >= job.deadline_secs
+            {
+                job.status = PlatformVerificationStatus::EscalatedToAdmin;
+                job.review_reason = Some("Platform verification timed out".into());
+                escalated.push(*match_id);
+            }
+        }
+        escalated
+    }
+
+    pub async fn status_of(&self, match_id: Uuid) -> Option<PlatformVerificationStatus> {
+        self.jobs.lock().await.get(&match_id).map(|j| j.status)
+    }
+}
+
+#[cfg(test)]
+mod webhook_verification_tests {
+    use super::*;
+
+    struct StubVerifier {
+        payload: PlatformWebhookPayload,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformVerifier for StubVerifier {
+        async fn fetch_match_result(
+            &self,
+            _platform: Platform,
+            _external_match_id: &str,
+        ) -> Result<PlatformWebhookPayload, String> {
+            Ok(self.payload.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_stub_verifier_moves_match_to_verified() {
+        let match_id = Uuid::from_u128(42);
+        let player_id = Uuid::from_u128(7);
+        let links = vec![LinkedIdentity {
+            user_id: player_id,
+            platform: Platform::PlayStation,
+            external_id: "psn-99".into(),
+            display_name: "PlayerOne".into(),
+        }];
+        let queue = PlatformVerificationQueue::new(15);
+
+        let job = queue
+            .enqueue(
+                match_id,
+                Platform::PlayStation,
+                "ext-match-1".into(),
+                vec![ReportedScore {
+                    user_id: player_id,
+                    score: 3,
+                }],
+                1_000,
+            )
+            .await;
+        assert_eq!(job.status, PlatformVerificationStatus::PendingVerification);
+
+        let verifier = StubVerifier {
+            payload: PlatformWebhookPayload {
+                match_id,
+                platform: Platform::PlayStation,
+                external_match_id: "ext-match-1".into(),
+                confirmed: true,
+                roster: vec![RosterEntryPayload {
+                    external_id: "psn-99".into(),
+                    score: 3,
+                }],
+            },
+        };
+
+        let status = queue.poll_verifier(&links, match_id, &verifier).await.unwrap();
+        assert_eq!(status, PlatformVerificationStatus::Verified);
+        assert_eq!(
+            queue.status_of(match_id).await,
+            Some(PlatformVerificationStatus::Verified)
+        );
+    }
+
+    #[tokio::test]
+    async fn score_mismatch_auto_flags_for_review() {
+        let match_id = Uuid::from_u128(43);
+        let player_id = Uuid::from_u128(8);
+        let links = vec![LinkedIdentity {
+            user_id: player_id,
+            platform: Platform::Xbox,
+            external_id: "xuid-8".into(),
+            display_name: "PlayerTwo".into(),
+        }];
+        let queue = PlatformVerificationQueue::new(15);
+
+        queue
+            .enqueue(
+                match_id,
+                Platform::Xbox,
+                "ext-match-2".into(),
+                vec![ReportedScore {
+                    user_id: player_id,
+                    score: 10,
+                }],
+                1_000,
+            )
+            .await;
+
+        let status = queue
+            .handle_webhook(
+                &links,
+                PlatformWebhookPayload {
+                    match_id,
+                    platform: Platform::Xbox,
+                    external_match_id: "ext-match-2".into(),
+                    confirmed: true,
+                    roster: vec![RosterEntryPayload {
+                        external_id: "xuid-8".into(),
+                        score: 2,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, PlatformVerificationStatus::FlaggedForReview);
+    }
+
+    #[tokio::test]
+    async fn timeout_after_n_minutes_escalates_to_admin_review() {
+        let match_id = Uuid::from_u128(44);
+        let player_id = Uuid::from_u128(9);
+        let queue = PlatformVerificationQueue::new(10);
+
+        queue
+            .enqueue(
+                match_id,
+                Platform::PlayStation,
+                "ext-match-3".into(),
+                vec![ReportedScore {
+                    user_id: player_id,
+                    score: 1,
+                }],
+                1_000,
+            )
+            .await;
+
+        // Before 10 minutes (600s): still pending
+        assert!(queue.escalate_expired(1_599).await.is_empty());
+        assert_eq!(
+            queue.status_of(match_id).await,
+            Some(PlatformVerificationStatus::PendingVerification)
+        );
+
+        // At/after 10 minutes: escalated to admin review
+        let escalated = queue.escalate_expired(1_600).await;
+        assert_eq!(escalated, vec![match_id]);
+        assert_eq!(
+            queue.status_of(match_id).await,
+            Some(PlatformVerificationStatus::EscalatedToAdmin)
+        );
+    }
+}

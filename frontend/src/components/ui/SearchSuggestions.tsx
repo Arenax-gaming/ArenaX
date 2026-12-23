@@ -60,7 +60,7 @@ export function SearchSuggestions({
     >
       {isLoading && (
         <div className="p-4 text-center text-muted-foreground">
-          <div className="inline-block animate-spin rounded-full h-4 w-4 border-2 border-primary border-t-transparent" />
+          <div className="inline-block motion-safe:animate-spin rounded-full h-4 w-4 border-2 border-primary border-t-transparent" />
           <span className="ml-2">Searching...</span>
         </div>
       )}

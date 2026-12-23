@@ -164,7 +164,7 @@ function MatchHubPageContent() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background px-4">
         <div className="text-center">
-          <RefreshCw className="mx-auto h-12 w-12 animate-spin text-primary" />
+          <RefreshCw className="mx-auto h-12 w-12 motion-safe:animate-spin text-primary" />
           <h1 className="mt-4 text-2xl font-bold text-foreground">Loading match...</h1>
         </div>
       </div>
@@ -575,7 +575,7 @@ function MatchHubPageContent() {
                     </>
                   ) : isReporting ? (
                     <>
-                      <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+                      <RefreshCw className="mr-2 h-4 w-4 motion-safe:animate-spin" />
                       Validating Report
                     </>
                   ) : (

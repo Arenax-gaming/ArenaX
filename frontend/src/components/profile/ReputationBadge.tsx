@@ -123,7 +123,7 @@ export function PlayerReputationBadge({ userId, className }: PlayerReputationBad
         className={cn(
           "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold border transition-shadow duration-500 outline-none focus-visible:ring-2 focus-visible:ring-primary",
           config.className,
-          glowing && "animate-pulse"
+          glowing && "motion-safe:animate-pulse"
         )}
         style={glowing ? { boxShadow: `0 0 12px 3px ${config.glow}` } : undefined}
       >

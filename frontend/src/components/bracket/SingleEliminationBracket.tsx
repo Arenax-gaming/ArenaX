@@ -447,7 +447,7 @@ function MatchCard({
           isActive && "border-emerald-400/70 bg-emerald-400/10 shadow-[0_20px_50px_-35px_rgba(52,211,153,0.8)]",
           match.status === "disputed" && "border-rose-400/70 bg-rose-500/10",
           !isCurrentUserMatch && !isActive && match.status !== "disputed" && "border-white/10 hover:border-white/25 hover:bg-white/10",
-          isHighlighted && "ring-4 ring-amber-400 ring-offset-2 ring-offset-slate-950 animate-pulse",
+          isHighlighted && "ring-4 ring-amber-400 ring-offset-2 ring-offset-slate-950 motion-safe:animate-pulse",
         )}
       >
         <div className="mb-3 flex items-center justify-between gap-3">

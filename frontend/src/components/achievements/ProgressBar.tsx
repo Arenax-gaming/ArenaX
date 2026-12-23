@@ -23,7 +23,7 @@ export function ProgressBar({ value, max, className, showLabel = false, animated
         <div
           className={cn(
             'h-full rounded-full bg-primary transition-all duration-700 ease-out',
-            animated && 'animate-in slide-in-from-left-full',
+            animated && 'motion-safe:animate-in slide-in-from-left-full',
             pct === 100 && 'bg-success'
           )}
           style={{ width: `${pct}%` }}

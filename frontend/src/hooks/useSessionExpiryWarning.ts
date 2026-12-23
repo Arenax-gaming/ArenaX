@@ -18,7 +18,7 @@ export const SESSION_EXPIRY_WARNING_SECONDS = 120;
 export interface UseSessionExpiryWarningReturn {
   /** True when the token expires within `SESSION_EXPIRY_WARNING_SECONDS`. */
   isOpen: boolean;
-  /** Seconds until the token expires, floored at 0. */
+  /** Seconds until the token expires, rounded up and floored at 0. */
   secondsRemaining: number;
   /** "Stay signed in": refreshes the token and (via `isOpen` going false) dismisses the modal. */
   extend: () => Promise<void>;
@@ -56,10 +56,11 @@ export function useSessionExpiryWarning(): UseSessionExpiryWarningReturn {
     }
 
     const tick = () => {
-      const remaining = Math.round((expiresAt - Date.now()) / 1_000);
+      const remainingMs = expiresAt - Date.now();
+      const remaining = Math.max(Math.ceil(remainingMs / 1_000), 0);
       setSecondsRemaining(remaining);
 
-      if (remaining <= 0 && !hasHandledExpiryRef.current) {
+      if (remainingMs <= 0 && !hasHandledExpiryRef.current) {
         hasHandledExpiryRef.current = true;
         logout();
         const query = searchParams?.toString();
@@ -72,7 +73,13 @@ export function useSessionExpiryWarning(): UseSessionExpiryWarningReturn {
 
     tick();
     const interval = setInterval(tick, 1_000);
-    return () => clearInterval(interval);
+    const timeUntilWarning = expiresAt - Date.now() - SESSION_EXPIRY_WARNING_SECONDS * 1_000;
+    const warningTimeout =
+      timeUntilWarning > 0 ? setTimeout(tick, timeUntilWarning) : null;
+    return () => {
+      clearInterval(interval);
+      if (warningTimeout !== null) clearTimeout(warningTimeout);
+    };
   }, [user, expiresAt, logout, router, pathname, searchParams]);
 
   const extend = useCallback(async () => {

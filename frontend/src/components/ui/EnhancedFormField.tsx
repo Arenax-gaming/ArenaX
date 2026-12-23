@@ -104,7 +104,7 @@ export function EnhancedFormField({
         <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center">
           {isValidating && (
             <Loader2
-              className="h-4 w-4 animate-spin text-muted-foreground"
+              className="h-4 w-4 motion-safe:animate-spin text-muted-foreground"
               aria-label="Validating"
             />
           )}
@@ -139,7 +139,7 @@ export function EnhancedFormField({
           id={errorId}
           role="alert"
           aria-live="polite"
-          className="text-sm font-medium text-destructive flex items-start gap-1.5 animate-in slide-in-from-top-1"
+          className="text-sm font-medium text-destructive flex items-start gap-1.5 motion-safe:animate-in slide-in-from-top-1"
         >
           <AlertCircle className="h-4 w-4 mt-0.5 flex-shrink-0" aria-hidden="true" />
           <span>{error}</span>
@@ -149,7 +149,7 @@ export function EnhancedFormField({
       {/* Success message (optional) */}
       {showSuccess && !hasError && (
         <p
-          className="text-sm font-medium text-green-600 flex items-center gap-1.5 animate-in slide-in-from-top-1"
+          className="text-sm font-medium text-green-600 flex items-center gap-1.5 motion-safe:animate-in slide-in-from-top-1"
           aria-live="polite"
         >
           <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
@@ -247,7 +247,7 @@ export function EnhancedTextAreaField({
           <div className="absolute right-3 top-3 flex items-center">
             {isValidating && (
               <Loader2
-                className="h-4 w-4 animate-spin text-muted-foreground"
+                className="h-4 w-4 motion-safe:animate-spin text-muted-foreground"
                 aria-label="Validating"
               />
             )}
@@ -283,7 +283,7 @@ export function EnhancedTextAreaField({
           id={errorId}
           role="alert"
           aria-live="polite"
-          className="text-sm font-medium text-destructive flex items-start gap-1.5 animate-in slide-in-from-top-1"
+          className="text-sm font-medium text-destructive flex items-start gap-1.5 motion-safe:animate-in slide-in-from-top-1"
         >
           <AlertCircle className="h-4 w-4 mt-0.5 flex-shrink-0" aria-hidden="true" />
           <span>{error}</span>
@@ -293,7 +293,7 @@ export function EnhancedTextAreaField({
       {/* Success message (optional) */}
       {showSuccess && !hasError && (
         <p
-          className="text-sm font-medium text-green-600 flex items-center gap-1.5 animate-in slide-in-from-top-1"
+          className="text-sm font-medium text-green-600 flex items-center gap-1.5 motion-safe:animate-in slide-in-from-top-1"
           aria-live="polite"
         >
           <CheckCircle2 className="h-4 w-4" aria-hidden="true" />

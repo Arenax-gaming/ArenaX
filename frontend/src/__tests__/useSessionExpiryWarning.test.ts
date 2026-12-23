@@ -71,6 +71,21 @@ describe("useSessionExpiryWarning", () => {
     expect(result.current.isOpen).toBe(false);
   });
 
+  it("opens exactly when the token enters the 2-minute warning window", () => {
+    mockExpiresAt = Date.now() + SESSION_EXPIRY_WARNING_SECONDS * 1_000 + 1;
+    const { result } = renderHook(() => useSessionExpiryWarning());
+
+    expect(result.current.isOpen).toBe(false);
+    expect(result.current.secondsRemaining).toBe(121);
+
+    act(() => {
+      jest.advanceTimersByTime(1);
+    });
+
+    expect(result.current.isOpen).toBe(true);
+    expect(result.current.secondsRemaining).toBe(120);
+  });
+
   it("opens when the token expires in 90 seconds", () => {
     mockExpiresAt = Date.now() + 90_000;
     const { result } = renderHook(() => useSessionExpiryWarning());

@@ -10,6 +10,7 @@ import React, {
 } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 
 type Placement = 'top' | 'bottom' | 'left' | 'right';
 
@@ -122,6 +123,7 @@ export interface TooltipContentProps {
 
 export function TooltipContent({ children, className }: TooltipContentProps) {
   const { open, placement, contentId } = useTooltipContext();
+  const prefersReducedMotion = useReducedMotion();
 
   return (
     <AnimatePresence>
@@ -129,9 +131,15 @@ export function TooltipContent({ children, className }: TooltipContentProps) {
         <motion.div
           id={contentId}
           role="tooltip"
-          initial={PLACEMENT_INITIAL[placement]}
-          animate={{ opacity: 1, x: 0, y: 0 }}
-          exit={PLACEMENT_INITIAL[placement]}
+          initial={
+            prefersReducedMotion ? { opacity: 0 } : PLACEMENT_INITIAL[placement]
+          }
+          animate={
+            prefersReducedMotion ? { opacity: 1 } : { opacity: 1, x: 0, y: 0 }
+          }
+          exit={
+            prefersReducedMotion ? { opacity: 0 } : PLACEMENT_INITIAL[placement]
+          }
           transition={{ duration: 0.12 }}
           className={cn(
             'absolute z-50 whitespace-nowrap rounded-md bg-gray-900 px-2.5 py-1.5 text-xs text-white shadow-md',

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import stellarWalletService from '../services/stellar-wallet.service';
 import walletRecoveryService from '../services/wallet-recovery.service';
 import { walletService } from '../services/wallet.service';
+import { walletEventsService } from '../services/wallet-events.service';
 import { HttpError } from '../utils/http-error';
 
 const TransactionType = $Enums.TransactionType;
@@ -242,6 +243,52 @@ export const internalTransfer = async (req: Request, res: Response, next: NextFu
         });
 
         res.status(201).json(tx);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * GET /wallet/events
+ * Returns the paginated wallet event log for the authenticated user.
+ */
+export const getWalletEvents = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        if (!userId) throw new HttpError(401, 'Unauthorized');
+
+        const page     = Math.max(1, parseInt(String(req.query.page  ?? '1'), 10));
+        const limit    = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10)));
+        const currency = req.query.currency as string | undefined;
+
+        const result = await walletEventsService.listForUser(userId, page, limit, currency);
+        res.json(result);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * GET /wallet/admin/recalculate
+ * Admin utility: derive a user's balance for a currency at an arbitrary point in time.
+ */
+export const recalculateBalanceAt = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId   = req.query.userId   as string;
+        const currency = req.query.currency as string;
+        const at       = req.query.at       as string;
+
+        if (!userId || !currency || !at) {
+            throw new HttpError(400, 'userId, currency, and at (ISO-8601 timestamp) are required');
+        }
+
+        const timestamp = new Date(at);
+        if (isNaN(timestamp.getTime())) {
+            throw new HttpError(400, 'at must be a valid ISO-8601 timestamp');
+        }
+
+        const balance = await walletEventsService.recalculateBalanceAt(userId, currency, timestamp);
+        res.json({ userId, currency, at, balance });
     } catch (error) {
         next(error);
     }
