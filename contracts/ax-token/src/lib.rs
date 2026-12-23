@@ -1,6 +1,7 @@
 #![no_std]
 
 mod flash_loan_protection;
+mod governance;
 use flash_loan_protection::FlashLoanGuard;
 
 use arenax_events::ax_token as events;
@@ -38,6 +39,10 @@ pub enum TokenError {
     BalanceCapExceeded = 10,
     /// Same-sequence re-use detected by the flash-loan guard.
     FlashLoanDetected = 11,
+    /// Vote participation is below the configured quorum percentage.
+    QuorumNotReached = 12,
+    /// Quorum must be a whole percentage from 0 through 100.
+    InvalidQuorumThreshold = 13,
 }
 
 /// Minimal client for the staking-manager contract, used for composite
@@ -232,6 +237,10 @@ pub enum DataKey {
     /// Per-wallet balance-cap value a governance proposal was created for
     /// (#1368) — the only path that may *raise* an existing cap.
     MaxBalanceCapProposal(u64),
+    QuorumThreshold,
+    QuorumThresholdProposal(u64),
+    /// Total AX supply when the proposal opened and AX represented by votes.
+    QuorumParticipation(u64),
 }
 
 /// Maximum value of `fee_split_bps` (100%).
@@ -831,33 +840,16 @@ impl AxToken {
         env.storage().instance().get(&DataKey::Pauser)
     }
 
-    /// Resolve who is authorized to toggle the pause right now and return the
-    /// address that should be recorded as the actor. Both the admin and the
-    /// configured pauser qualify; if neither authorizes the call, it reverts.
-    /// Uses the non-panishing `requires_auth` so "admin OR pauser" can be
-    /// expressed without one of the two short-circuiting the other.
-    fn require_pauser(env: &Env) -> Address {
-        let admin = Self::get_admin(env);
-        let pauser = Self::get_pauser(env.clone());
-
-        let admin_authed = admin.requires_auth();
-        let pauser_authed = pauser.as_ref().map(|p| p.requires_auth()).unwrap_or(false);
-
-        if !(admin_authed || pauser_authed) {
+    /// Authenticate the admin or the configured pauser for a pause transition.
+    fn require_pauser(env: &Env, actor: &Address) {
+        if actor != &Self::get_admin(env) && Self::get_pauser(env.clone()).as_ref() != Some(actor) {
             panic!("not authorized to pause");
         }
-
-        // Prefer the pauser as the recorded actor when it authorized, so the
-        // audit trail reflects the guardian that actually froze transfers.
-        if pauser_authed {
-            pauser.unwrap()
-        } else {
-            admin
-        }
+        actor.require_auth();
     }
 
-    pub fn pause(env: Env, reason: Symbol) {
-        let actor = Self::require_pauser(&env);
+    pub fn pause(env: Env, actor: Address, reason: Symbol) {
+        Self::require_pauser(&env, &actor);
 
         let timeout = env
             .storage()
@@ -888,8 +880,8 @@ impl AxToken {
     /// `pause` does (the admin or the configured pauser), so a freeze can be
     /// lifted without convening a full governance vote when speed matters
     /// (#1368).
-    pub fn unpause(env: Env) {
-        Self::require_pauser(&env);
+    pub fn unpause(env: Env, actor: Address) {
+        Self::require_pauser(&env, &actor);
 
         if let Some(mut info) = env
             .storage()
@@ -904,7 +896,7 @@ impl AxToken {
         arenax_events::emergency_pause::emit_unpaused(
             &env,
             &env.current_contract_address(),
-            &Self::get_admin(&env),
+            &actor,
         );
     }
 
@@ -978,25 +970,8 @@ impl AxToken {
             .set(&DataKey::PauseTimeout, &timeout_seconds);
     }
 
-    pub fn unpause_via_governance(env: Env, proposal_id: u64) {
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .expect("proposal not found");
-
-        if env.ledger().timestamp() <= proposal.end_time {
-            panic!("voting period not ended");
-        }
-
-        if proposal.votes_for <= proposal.votes_against {
-            panic!("proposal did not pass");
-        }
-
-        if proposal.executed {
-            panic!("proposal already executed");
-        }
-
+    pub fn unpause_via_governance(env: Env, proposal_id: u64) -> Result<(), TokenError> {
+        let mut proposal = governance::validate_execution(&env, proposal_id, false)?;
         proposal.executed = true;
         env.storage()
             .instance()
@@ -1017,6 +992,7 @@ impl AxToken {
             &env.current_contract_address(),
             &proposal.proposer,
         );
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------
@@ -1056,24 +1032,12 @@ impl AxToken {
     ///
     /// This is the only path that may raise the cap. `set_supply_cap` is
     /// admin-only and can only tighten an existing cap.
-    pub fn adjust_cap_via_governance(env: Env, proposal_id: u64, new_cap: i128) {
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .expect("proposal not found");
-
-        if env.ledger().timestamp() <= proposal.end_time {
-            panic!("voting period not ended");
-        }
-
-        if proposal.votes_for <= proposal.votes_against {
-            panic!("proposal did not pass");
-        }
-
-        if proposal.executed {
-            panic!("proposal already executed");
-        }
+    pub fn adjust_cap_via_governance(
+        env: Env,
+        proposal_id: u64,
+        new_cap: i128,
+    ) -> Result<(), TokenError> {
+        let mut proposal = governance::validate_execution(&env, proposal_id, false)?;
 
         if new_cap <= 0 {
             panic!("supply cap must be positive");
@@ -1089,6 +1053,7 @@ impl AxToken {
         env.storage()
             .instance()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------
@@ -1101,7 +1066,7 @@ impl AxToken {
     /// A stored cap of `0` disables the check. The first call may introduce a
     /// finite cap; once one is set this path can only lower it or disable it.
     /// Raising an existing cap is governance-only via
-    /// [`Self::set_max_balance_cap_via_governance`].
+    /// [`Self::set_balance_cap_via_governance`].
     ///
     /// Lowering the cap never force-reduces an existing holder that already
     /// exceeds the new limit — it simply prevents that wallet from receiving
@@ -1159,28 +1124,14 @@ impl AxToken {
 
     /// Apply a passed per-wallet balance-cap proposal. This is the only way to
     /// raise an existing cap. `0` (disabling the check) is a valid outcome.
-    pub fn set_max_balance_cap_via_governance(env: Env, proposal_id: u64) {
+    pub fn set_balance_cap_via_governance(env: Env, proposal_id: u64) -> Result<(), TokenError> {
         let new_cap: i128 = env
             .storage()
             .instance()
             .get(&DataKey::MaxBalanceCapProposal(proposal_id))
             .expect("not a max balance cap proposal");
 
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .expect("proposal not found");
-
-        if env.ledger().timestamp() <= proposal.end_time {
-            panic!("voting period not ended");
-        }
-        if proposal.votes_for <= proposal.votes_against {
-            panic!("proposal did not pass");
-        }
-        if proposal.executed {
-            panic!("proposal already executed");
-        }
+        let mut proposal = governance::validate_execution(&env, proposal_id, false)?;
         if new_cap < 0 {
             panic!("balance cap must not be negative");
         }
@@ -1195,6 +1146,7 @@ impl AxToken {
 
         env.events()
             .publish((symbol_short!("BAL_CAP"), proposal_id), new_cap);
+        Ok(())
     }
 
     /// Enforce the per-wallet cap on a prospective balance. A `0` cap is a
@@ -1295,27 +1247,14 @@ impl AxToken {
 
     /// Apply a passed fee-split proposal. This is the only way to change
     /// `fee_split_bps`.
-    pub fn set_fee_split_via_governance(env: Env, proposal_id: u64) -> u32 {
+    pub fn set_fee_split_via_governance(env: Env, proposal_id: u64) -> Result<u32, TokenError> {
         let new_bps: u32 = env
             .storage()
             .instance()
             .get(&DataKey::FeeSplitProposal(proposal_id))
             .expect("not a fee split proposal");
 
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .expect("proposal not found");
-        if env.ledger().timestamp() <= proposal.end_time {
-            panic!("voting period not ended");
-        }
-        if proposal.votes_for <= proposal.votes_against {
-            panic!("proposal did not pass");
-        }
-        if proposal.executed {
-            panic!("proposal already executed");
-        }
+        let mut proposal = governance::validate_execution(&env, proposal_id, false)?;
 
         proposal.executed = true;
         env.storage()
@@ -1327,7 +1266,7 @@ impl AxToken {
 
         env.events()
             .publish((symbol_short!("FEE_BPS"), proposal_id), new_bps);
-        new_bps
+        Ok(new_bps)
     }
 
     /// Process a tournament fee of `amount` AX paid by `payer`.
@@ -1701,6 +1640,10 @@ impl AxToken {
         env.storage()
             .instance()
             .set(&DataKey::ProposalCounter, &counter);
+        env.storage().instance().set(
+            &DataKey::QuorumParticipation(counter),
+            &(Self::total_supply(&env), 0i128),
+        );
 
         env.events().publish(
             (
@@ -1740,7 +1683,8 @@ impl AxToken {
         // not live, so it can't be inflated by acquiring tokens or a
         // delegation after the proposal opened.
         // Composite power includes AX checkpoints + stake weight + escrow (#914).
-        let voting_power = Self::composite_voting_power(&env, &voter, proposal.snapshot_ledger);
+        let checkpoint_power = Self::power_at(&env, &voter, proposal.snapshot_ledger);
+        let voting_power = Self::composite_voting_power(&env, &voter, checkpoint_power);
 
         if voting_power <= 0 {
             panic!("no voting power");
@@ -1756,6 +1700,15 @@ impl AxToken {
             .instance()
             .set(&DataKey::Proposal(proposal_id), &proposal);
         env.storage().instance().set(&vote_key, &true);
+        let quorum_key = DataKey::QuorumParticipation(proposal_id);
+        if let Some((supply, turnout)) =
+            env.storage().instance().get::<_, (i128, i128)>(&quorum_key)
+        {
+            env.storage().instance().set(
+                &quorum_key,
+                &(supply, turnout.saturating_add(checkpoint_power.max(0))),
+            );
+        }
 
         let records_key = DataKey::VoteRecords(proposal_id);
         let mut records: Vec<VoteRecord> = env
@@ -1793,6 +1746,61 @@ impl AxToken {
         env.storage()
             .instance()
             .get(&DataKey::Proposal(proposal_id))
+    }
+
+    /// Minimum participation as a whole percentage. `0` disables enforcement.
+    pub fn get_quorum_threshold(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::QuorumThreshold)
+            .unwrap_or(0)
+    }
+
+    /// Current participation (rounded down) and the required percentage.
+    pub fn get_proposal_quorum(env: Env, proposal_id: u64) -> (u32, u32) {
+        let proposal = Self::get_proposal(env.clone(), proposal_id).expect("proposal not found");
+        (
+            governance::participation_percentage(&env, &proposal),
+            Self::get_quorum_threshold(&env),
+        )
+    }
+
+    /// Open an admin-authorized proposal for a specific quorum percentage.
+    pub fn propose_quorum_threshold(
+        env: Env,
+        threshold: u32,
+        voting_duration: u64,
+    ) -> Result<u64, TokenError> {
+        if threshold > 100 {
+            return Err(TokenError::InvalidQuorumThreshold);
+        }
+        let admin = Self::get_admin(&env);
+        let description = String::from_str(&env, "Update quorum_threshold");
+        let proposal_id = Self::create_proposal(env.clone(), admin, description, voting_duration);
+        env.storage()
+            .instance()
+            .set(&DataKey::QuorumThresholdProposal(proposal_id), &threshold);
+        Ok(proposal_id)
+    }
+
+    /// Apply the percentage approved by a completed vote under the current quorum.
+    pub fn set_quorum_via_governance(env: Env, proposal_id: u64) -> Result<u32, TokenError> {
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::QuorumThresholdProposal(proposal_id))
+            .expect("not a quorum threshold proposal");
+        let mut proposal = governance::validate_execution(&env, proposal_id, true)?;
+        proposal.executed = true;
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+        env.storage()
+            .instance()
+            .set(&DataKey::QuorumThreshold, &threshold);
+        env.events()
+            .publish((symbol_short!("QUORUM"), proposal_id), threshold);
+        Ok(threshold)
     }
 
     /// Set the grace period before passed unexecuted proposals can be expired
@@ -1859,6 +1867,12 @@ impl AxToken {
         env.storage()
             .instance()
             .remove(&DataKey::Proposal(proposal_id));
+        env.storage()
+            .instance()
+            .remove(&DataKey::QuorumParticipation(proposal_id));
+        env.storage()
+            .instance()
+            .remove(&DataKey::QuorumThresholdProposal(proposal_id));
 
         env.events().publish(
             (
@@ -1872,25 +1886,8 @@ impl AxToken {
     /// General execution hook for passed proposals
     ///
     /// Marks the proposal as executed and emits the general execution event with calldata.
-    pub fn execute_proposal(env: Env, proposal_id: u64, calldata: Bytes) {
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .expect("proposal not found");
-
-        if env.ledger().timestamp() <= proposal.end_time {
-            panic!("voting period not ended");
-        }
-
-        if proposal.votes_for <= proposal.votes_against {
-            panic!("proposal did not pass");
-        }
-
-        if proposal.executed {
-            panic!("proposal already executed");
-        }
-
+    pub fn execute_proposal(env: Env, proposal_id: u64, calldata: Bytes) -> Result<(), TokenError> {
+        let mut proposal = governance::validate_execution(&env, proposal_id, false)?;
         proposal.executed = true;
         env.storage()
             .instance()
@@ -1903,6 +1900,7 @@ impl AxToken {
             ),
             (proposal_id, calldata),
         );
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------
@@ -2356,7 +2354,8 @@ impl AxToken {
     /// When quadratic voting is enabled the *sum* is square-rooted before
     /// being returned, so whales cannot dominate linearly (#914).
     pub fn get_total_voting_power_at(env: Env, address: Address, ledger_seq: u32) -> i128 {
-        Self::composite_voting_power(&env, &address, ledger_seq)
+        let checkpoint_power = Self::power_at(&env, &address, ledger_seq);
+        Self::composite_voting_power(&env, &address, checkpoint_power)
     }
 
     // ---------------------------------------------------------------------------
@@ -2383,10 +2382,7 @@ impl AxToken {
     /// When delegation is active the checkpoint power already includes the
     /// delegated amount; stake power is always per-voter (delegating AX
     /// tokens doesn't move them out of the staking contract).
-    fn composite_voting_power(env: &Env, address: &Address, ledger_seq: u32) -> i128 {
-        // 1. Token checkpoint power (snapshot at proposal creation ledger)
-        let checkpoint_power = Self::power_at(env, address, ledger_seq);
-
+    fn composite_voting_power(env: &Env, address: &Address, checkpoint_power: i128) -> i128 {
         // 2 & 3. Stake power — cross-contract call if staking contract is set
         let stake_power: i128 = if let Some(staking_addr) = env
             .storage()
