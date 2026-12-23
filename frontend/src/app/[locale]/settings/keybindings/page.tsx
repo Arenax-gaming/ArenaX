@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowLeft, User, Gamepad2, Bell, Lock, Accessibility, Palette, Keyboard, ShieldCheck } from "lucide-react";
 import { useSettings } from "@/hooks/useSettings";
 import { KeyBindings } from "@/components/settings/KeyBindings";
+import { SettingsUnsavedChangesGuard } from "@/components/settings/SettingsUnsavedChangesGuard";
 
 const navigationItems = [
   {
@@ -69,6 +70,7 @@ export default function KeyBindingsSettingsPage() {
   const {
     settings,
     isSaving,
+    unsavedChanges,
     updateGame,
     saveSettings,
     updateKeyBinding,
@@ -77,6 +79,7 @@ export default function KeyBindingsSettingsPage() {
 
   return (
     <div className="min-h-screen bg-background">
+      <SettingsUnsavedChangesGuard when={unsavedChanges} />
       {/* Header */}
       <div className="border-b bg-card">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
