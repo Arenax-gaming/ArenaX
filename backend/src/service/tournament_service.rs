@@ -3201,10 +3201,32 @@ impl TournamentService {
     // TODO: Implement proper realtime module with event types
     async fn publish_tournament_event(
         &self,
-        _event_data: serde_json::Value,
+        event_data: serde_json::Value,
     ) -> Result<(), ApiError> {
-        // Placeholder for real-time tournament event publishing
-        // Will be implemented when realtime module is added
+        let Some(tid_str) = event_data.get("tournament_id").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Ok(tournament_id) = uuid::Uuid::parse_str(tid_str) else {
+            return Ok(());
+        };
+        let channel = crate::realtime::events::channels::tournament_channel(tournament_id);
+        let payload = serde_json::to_string(&event_data).unwrap_or_default();
+
+        let Ok(redis_url) = std::env::var("REDIS_URL") else {
+            return Ok(());
+        };
+        let Ok(client) = redis::Client::open(redis_url) else {
+            return Ok(());
+        };
+        let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+            return Ok(());
+        };
+        let _: Result<(), _> = redis::cmd("PUBLISH")
+            .arg(&channel)
+            .arg(&payload)
+            .query_async(&mut conn)
+            .await;
+
         Ok(())
     }
 
