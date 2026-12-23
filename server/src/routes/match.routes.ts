@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { reportScore, raiseDispute, createMatch } from '../controllers/match.controller';
+import { reportScore, raiseDispute, createMatch, batchUpdateStats } from '../controllers/match.controller';
 import { authenticateJWT } from '../middleware/auth.middleware';
 import { paymentRateLimiter } from '../middleware/rate-limit.middleware';
 
@@ -31,5 +31,6 @@ router.post(
     reportScore
 );
 router.post('/:id/dispute', paymentRateLimiter, raiseDispute);
+router.post('/stats/batch', paymentRateLimiter, batchUpdateStats);
 
 export default router;

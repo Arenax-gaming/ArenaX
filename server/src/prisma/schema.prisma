@@ -395,3 +395,57 @@ model WalletKeyAccessAudit {
   @@index([walletId, createdAt])
   @@index([actorUserId, createdAt])
 }
+
+model PlayerStat {
+  id        String   @id @default(uuid())
+  playerId  String
+  matchId   String
+  gameType  String   @default("default")
+  stats     Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([playerId, matchId])
+  @@index([matchId])
+  @@index([playerId])
+}
+
+model KafkaDlq {
+  id           String    @id @default(uuid())
+  topic        String
+  partition    Int
+  offset       String
+  key          String?
+  payload      String    // raw message value (string)
+  errorReason  String
+  errorDetail  String
+  resolvedAt   DateTime?
+  resolvedBy   String?
+  archivedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([topic, resolvedAt])
+  @@index([createdAt])
+}
+
+// Immutable event-sourcing log for wallet balance changes.
+// Every balance mutation appends one record here; the Ledger table
+// caches the running totals for fast reads.
+model WalletEvent {
+  id             String   @id @default(uuid())
+  userId         String
+  type           String   // CREDIT | DEBIT | ESCROW_LOCK | ESCROW_RELEASE | ESCROW_SLASH | PLATFORM_FEE | PRIZE_POOL_FUND
+  currency       String
+  amount         String   // stored as string to preserve arbitrary precision
+  balanceBefore  String
+  balanceAfter   String
+  actorId        String?
+  note           String?
+  matchId        String?
+  idempotencyKey String   @unique
+  createdAt      DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([currency])
+  @@index([idempotencyKey])
+}

@@ -13,6 +13,7 @@ export const SUPPORTED_LOCALES: BackendLocale[] = [
   { code: 'es', label: 'Spanish', direction: 'ltr' },
   { code: 'fr', label: 'French', direction: 'ltr' },
   { code: 'ar', label: 'Arabic', direction: 'rtl' },
+  { code: 'ha', label: 'Hausa', direction: 'ltr' },
   { code: 'yo', label: 'Yoruba', direction: 'ltr' },
 ];
 
