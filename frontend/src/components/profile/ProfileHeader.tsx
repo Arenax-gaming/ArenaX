@@ -11,6 +11,7 @@ import {
   UserMinus, 
   MessageCircle, 
   Share2, 
+  Users,
   Trophy, 
   Calendar,
   MapPin,
@@ -23,6 +24,7 @@ import {
   BadgeCheck
 } from 'lucide-react';
 import { LINKED_ACCOUNTS_STORAGE_KEY } from '../../hooks/useSettings';
+import { useOptimisticFriendCount, useOptimisticSocial } from '@/hooks/useFriendRequests';
 
 interface ProfileHeaderProps {
   user: PublicProfile;
@@ -31,6 +33,8 @@ interface ProfileHeaderProps {
   onAddFriend?: () => void;
   onRemoveFriend?: () => void;
   onMessage?: () => void;
+  /** Server-known friend count; optimistic accept/decline deltas are applied on top. */
+  friendCount?: number;
 }
 
 export function ProfileHeader({
@@ -40,8 +44,11 @@ export function ProfileHeader({
   onAddFriend,
   onRemoveFriend,
   onMessage,
+  friendCount,
 }: ProfileHeaderProps) {
   const [copied, setCopied] = useState(false);
+  const optimisticFriendCount = useOptimisticFriendCount(friendCount ?? 0);
+  const social = useOptimisticSocial();
 
   // Platform verification badge (#1710): server-provided linked accounts, or
   // the owner's locally cached links from settings.
@@ -219,6 +226,12 @@ export function ProfileHeader({
                   <Calendar className="h-4 w-4" />
                   Joined {joinDate}
                 </span>
+                {(friendCount !== undefined || social.friendCountDelta !== 0) && (
+                  <span className="flex items-center gap-1" data-testid="profile-friend-count">
+                    <Users className="h-4 w-4" />
+                    {optimisticFriendCount} {optimisticFriendCount === 1 ? 'Friend' : 'Friends'}
+                  </span>
+                )}
               </div>
 
               {/* Bio */}

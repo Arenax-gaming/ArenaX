@@ -9,10 +9,12 @@ import type { Friend, FriendRequest, SocialUser } from "@/types/social";
 import {
   useFriendsList,
   usePendingFriendRequests,
-  useAddFriend,
-  useAcceptFriendRequest,
   useSuggestedUsers,
 } from "@/hooks/useSocial";
+import {
+  useOptimisticFriendActions,
+  useOptimisticSocial,
+} from "@/hooks/useFriendRequests";
 
 interface InviteFriendsProps {
   /** Pre-fetched friends list. Falls back to useFriendsList when omitted. */
@@ -44,17 +46,13 @@ export function InviteFriends({
   const [emailInput, setEmailInput] = useState("");
   const [copied, setCopied] = useState(false);
 
-  // Session-scoped set of user IDs for which an invite has been sent.
-  // Persists across re-renders and server-data refreshes without a server round-trip.
-  const [invitedUserIds, setInvitedUserIds] = useState<ReadonlySet<string>>(
-    () => new Set()
-  );
+  // Shared optimistic state keeps button labels consistent across components.
+  const social = useOptimisticSocial();
+  const actions = useOptimisticFriendActions();
 
   const { data: friendsData } = useFriendsList();
   const { data: suggestedData } = useSuggestedUsers();
   const { data: requestsData } = usePendingFriendRequests();
-  const addFriendMutation = useAddFriend();
-  const acceptRequestMutation = useAcceptFriendRequest();
 
   const friends = propFriends ?? friendsData?.friends ?? [];
   const allUsers = propAllUsers ?? suggestedData ?? [];
@@ -64,12 +62,16 @@ export function InviteFriends({
   const incomingRequestByUserId = useMemo(() => {
     const map = new Map<string, FriendRequest>();
     for (const req of incomingRequests) {
-      if (req.status === "pending") {
+      if (
+        req.status === "pending" &&
+        !social.acceptedRequestIds[req.id] &&
+        !social.removedRequestIds[req.id]
+      ) {
         map.set(req.fromUser?.id ?? req.id, req);
       }
     }
     return map;
-  }, [incomingRequests]);
+  }, [incomingRequests, social.acceptedRequestIds, social.removedRequestIds]);
 
   const friendIds = useMemo(() => new Set(friends.map((f) => f.id)), [friends]);
 
@@ -80,34 +82,20 @@ export function InviteFriends({
     );
   }, [allUsers, friendIds, searchQuery]);
 
-  const handleInvite = (userId: string) => {
-    if (invitedUserIds.has(userId)) return;
-
-    // Optimistic update — the button flips to "Invited" immediately.
-    setInvitedUserIds((prev) => new Set([...prev, userId]));
-
-    if (onInviteFriend) {
-      onInviteFriend(userId);
-    } else {
-      addFriendMutation.mutate(userId, {
-        onError: () => {
-          // Roll back if the server rejected the request.
-          setInvitedUserIds((prev) => {
-            const next = new Set(prev);
-            next.delete(userId);
-            return next;
-          });
-        },
-      });
-    }
+  const handleInvite = (userId: string, username: string) => {
+    // Optimistic update — the button flips to "Invited" immediately and
+    // rolls back with a toast if the server rejects the request.
+    actions.sendRequest(userId, username, Boolean(onInviteFriend));
+    onInviteFriend?.(userId);
   };
 
-  const handleAccept = (requestId: string) => {
-    if (onAcceptRequest) {
-      onAcceptRequest(requestId);
-    } else {
-      acceptRequestMutation.mutate(requestId);
-    }
+  const handleAccept = (request: FriendRequest) => {
+    actions.acceptRequest(
+      request.id,
+      request.fromUser?.id ?? request.id,
+      Boolean(onAcceptRequest)
+    );
+    onAcceptRequest?.(request.id);
   };
 
   const inviteLink =
@@ -178,7 +166,8 @@ export function InviteFriends({
               ) : (
                 filteredSuggestions.map((user) => {
                   const incomingRequest = incomingRequestByUserId.get(user.id);
-                  const isInvited = invitedUserIds.has(user.id);
+                  const status = social.statuses[user.id];
+                  const isInvited = status === "requested" || status === "friends";
 
                   return (
                     <div
@@ -208,7 +197,8 @@ export function InviteFriends({
                           variant="primary"
                           size="sm"
                           className="h-8 shrink-0"
-                          onClick={() => handleAccept(incomingRequest.id)}
+                          onClick={() => handleAccept(incomingRequest)}
+                          disabled={actions.isPending}
                         >
                           <Check className="h-4 w-4 mr-1" />
                           Accept request
@@ -221,14 +211,15 @@ export function InviteFriends({
                           disabled
                         >
                           <Check className="h-4 w-4 mr-1" />
-                          Invited
+                          {status === "friends" ? "Friends" : "Invited"}
                         </Button>
                       ) : (
                         <Button
                           variant="outline"
                           size="sm"
                           className="h-8 shrink-0"
-                          onClick={() => handleInvite(user.id)}
+                          onClick={() => handleInvite(user.id, user.username)}
+                          disabled={actions.isPending}
                         >
                           <UserPlus className="h-4 w-4 mr-1" />
                           Invite

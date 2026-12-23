@@ -5,6 +5,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { AvatarWithStatus } from "./OnlineStatus";
 import type { FriendRequest } from "@/types/social";
+import {
+  useOptimisticFriendActions,
+  useOptimisticSocial,
+} from "@/hooks/useFriendRequests";
 
 interface FriendRequestsProps {
   requests: FriendRequest[];
@@ -13,7 +17,21 @@ interface FriendRequestsProps {
 }
 
 export function FriendRequests({ requests, onAccept, onDecline }: FriendRequestsProps) {
-  const pendingRequests = requests.filter(r => r.status === "pending");
+  const social = useOptimisticSocial();
+  const actions = useOptimisticFriendActions();
+  const pendingRequests = requests.filter(
+    r => r.status === "pending" && !social.acceptedRequestIds[r.id] && !social.removedRequestIds[r.id]
+  );
+
+  const handleAccept = (request: FriendRequest) => {
+    actions.acceptRequest(request.id, request.fromUser.id);
+    onAccept(request.id);
+  };
+
+  const handleDecline = (request: FriendRequest) => {
+    actions.declineRequest(request.id);
+    onDecline(request.id);
+  };
 
   if (pendingRequests.length === 0) {
     return (
@@ -83,7 +101,8 @@ export function FriendRequests({ requests, onAccept, onDecline }: FriendRequests
                     variant="primary"
                     size="sm"
                     className="h-8"
-                    onClick={() => onAccept(request.id)}
+                    onClick={() => handleAccept(request)}
+                    disabled={actions.isPending}
                   >
                     <Check className="h-4 w-4 mr-1" />
                     Accept
@@ -92,7 +111,8 @@ export function FriendRequests({ requests, onAccept, onDecline }: FriendRequests
                     variant="outline"
                     size="sm"
                     className="h-8"
-                    onClick={() => onDecline(request.id)}
+                    onClick={() => handleDecline(request)}
+                    disabled={actions.isPending}
                   >
                     <X className="h-4 w-4 mr-1" />
                     Decline
@@ -118,7 +138,10 @@ export function FriendRequestManager({
   onAccept,
   onDecline,
 }: FriendRequestManagerProps) {
-  const pendingRequests = requests.filter(r => r.status === "pending");
+  const social = useOptimisticSocial();
+  const pendingRequests = requests.filter(
+    r => r.status === "pending" && !social.acceptedRequestIds[r.id] && !social.removedRequestIds[r.id]
+  );
   const processedRequests = allRequests?.filter(r => r.status !== "pending") || [];
 
   return (
