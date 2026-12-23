@@ -4,9 +4,34 @@ import { AuditService } from './audit.service';
 import { createNotificationService } from './notification.service';
 import { uploadMatchScreenshot } from './storage.service';
 import { logger } from './logger.service';
+import { cacheService } from './cache.service';
 
 const notificationService = createNotificationService();
 import os from 'node:os';
+
+/** TTL for cached match correction results (24 hours in seconds). */
+const MATCH_CORRECTION_TTL = 24 * 60 * 60;
+
+/** Build the Redis key for a match correction idempotency entry. */
+function matchCorrectionKey(matchId: string, idempotencyKey: string): string {
+    return `match_correction:${matchId}:${idempotencyKey}`;
+}
+
+export interface MatchCorrectionInput {
+    winnerId: string | null;
+    scoreA?: number;
+    scoreB?: number;
+    reason?: string;
+}
+
+export interface MatchCorrectionResult {
+    matchId: string;
+    idempotencyKey: string;
+    winnerId: string | null;
+    status: string;
+    correctedAt: string;
+    cached: boolean;
+}
 
 // ── Stale dispute auto-close (#1651) ────────────────────────────────────────
 // Disputes left OPEN longer than this are eligible for automatic closure.
@@ -591,5 +616,151 @@ export class MatchService {
             },
             orderBy: { createdAt: 'asc' },
         });
+    }
+
+    /**
+     * Correct a match result with idempotency-key support.
+     *
+     * - Requires a non-empty `idempotencyKey`.  Missing key → throws with a
+     *   400-appropriate message.
+     * - A second call with the same (matchId, idempotencyKey) pair returns the
+     *   cached result without re-applying the correction or re-triggering
+     *   leaderboard recalculation.
+     * - A new idempotency key on the same match always applies the correction
+     *   fresh and fires recalculation.
+     * - Cached results expire after 24 hours; after that the same key is
+     *   treated as new.
+     */
+    async correctMatchResult(
+        matchId: string,
+        idempotencyKey: string,
+        input: MatchCorrectionInput,
+        adminId: string,
+    ): Promise<MatchCorrectionResult> {
+        if (!idempotencyKey || idempotencyKey.trim() === '') {
+            throw Object.assign(
+                new Error('Idempotency-Key header is required'),
+                { statusCode: 400, code: 'MISSING_IDEMPOTENCY_KEY' },
+            );
+        }
+
+        const cacheKey = matchCorrectionKey(matchId, idempotencyKey);
+
+        // --- Cache hit: return stored result without re-applying ---
+        const cached = await cacheService.get<MatchCorrectionResult>(cacheKey);
+        if (cached !== null) {
+            logger.info('Match correction idempotency cache hit', { matchId, idempotencyKey });
+            return { ...cached, cached: true };
+        }
+
+        const prisma = getDatabaseClient();
+
+        const match = await prisma.match.findUnique({ where: { id: matchId } });
+        if (!match) {
+            throw Object.assign(new Error('Match not found'), { statusCode: 404 });
+        }
+
+        // Apply the correction inside a transaction so the match update and
+        // the audit log land atomically.
+        const updatedMatch = await prisma.$transaction(async (tx) => {
+            const updated = await tx.match.update({
+                where: { id: matchId },
+                data: {
+                    winnerId: input.winnerId,
+                    status: MatchStatus.FINALIZED,
+                    ...(input.scoreA !== undefined || input.scoreB !== undefined
+                        ? {
+                              metadata: {
+                                  ...(typeof match.metadata === 'object' && match.metadata !== null
+                                      ? (match.metadata as Record<string, unknown>)
+                                      : {}),
+                                  adminCorrection: {
+                                      scoreA: input.scoreA,
+                                      scoreB: input.scoreB,
+                                      reason: input.reason,
+                                      correctedAt: new Date().toISOString(),
+                                      correctedBy: adminId,
+                                  },
+                              } as any,
+                          }
+                        : {}),
+                },
+            });
+
+            await AuditService.logAction({
+                adminId,
+                action: 'CORRECT_MATCH_RESULT',
+                targetType: 'MATCH',
+                targetId: matchId,
+                details: {
+                    idempotencyKey,
+                    winnerId: input.winnerId,
+                    scoreA: input.scoreA,
+                    scoreB: input.scoreB,
+                    reason: input.reason,
+                },
+            });
+
+            return updated;
+        });
+
+        // Trigger leaderboard recalculation (fire-and-forget; failures are
+        // logged but must not roll back the correction that already committed).
+        this.triggerLeaderboardRecalculation(matchId, updatedMatch.winnerId).catch((err) => {
+            logger.error('Leaderboard recalculation failed after match correction', {
+                matchId,
+                error: err,
+            });
+        });
+
+        const result: MatchCorrectionResult = {
+            matchId,
+            idempotencyKey,
+            winnerId: updatedMatch.winnerId,
+            status: updatedMatch.status,
+            correctedAt: new Date().toISOString(),
+            cached: false,
+        };
+
+        // Store in cache for 24 hours so duplicate requests return this result.
+        await cacheService.set(cacheKey, result, MATCH_CORRECTION_TTL);
+
+        return result;
+    }
+
+    /**
+     * Trigger leaderboard recalculation for a corrected match.
+     * This is intentionally fire-and-forget from `correctMatchResult`.
+     */
+    private async triggerLeaderboardRecalculation(
+        matchId: string,
+        winnerId: string | null,
+    ): Promise<void> {
+        logger.info('Triggering leaderboard recalculation after match correction', {
+            matchId,
+            winnerId,
+        });
+        // The leaderboard service integration point.  In the current
+        // architecture the recalculation is handled by the Rust backend via
+        // an event; here we emit a structured log entry that the backend's
+        // event monitor can pick up, and perform any Node-side stat updates
+        // (e.g. Prisma user win/loss counters) as needed.
+        const prisma = getDatabaseClient();
+        if (winnerId) {
+            await prisma.match.findUnique({ where: { id: matchId } }).then(async (match) => {
+                if (!match) return;
+                const loserId =
+                    match.playerAId === winnerId ? match.playerBId : match.playerAId;
+                // Update win/loss counters — best-effort; errors are non-fatal.
+                await Promise.all([
+                    (prisma as any).user
+                        .update({ where: { id: winnerId }, data: { wins: { increment: 1 } } })
+                        .catch(() => {}),
+                    (prisma as any).user
+                        .update({ where: { id: loserId }, data: { losses: { increment: 1 } } })
+                        .catch(() => {}),
+                ]);
+            });
+        }
     }
 }

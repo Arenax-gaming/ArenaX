@@ -8,7 +8,8 @@ import { confirmationService } from '../services/confirmation.service';
 import { MaintenanceService } from '../services/maintenance.service';
 import { extractAssetKey, generateSignedAssetUrl } from '../services/storage.service';
 import { logger } from '../services/logger.service';
-import { dlqService } from '../services/kafka/dlq.service';
+import { getQueueAdapter } from '../services/queue.service';
+import { vacuumAnalyse, getVacuumHistory, isVacuumRunning } from '../services/database.service';
 
 const matchService = new MatchService();
 const adminService: AdminService = createAdminService();
@@ -492,34 +493,133 @@ export const getMaintenanceStatus = (req: Request, res: Response): void => {
     res.status(200).json(MaintenanceService.getInstance().getStatus());
 };
 
-export const listDlqEntries = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const page  = Math.max(1, parseInt(String(req.query.page  ?? '1'), 10));
-    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10)));
-    const result = await dlqService.listUnresolved(page, limit);
-    res.status(200).json(result);
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
+/**
+ * GET /admin/db/vacuum-history
+ *
+ * Returns the last 7 days of VACUUM ANALYSE runs, newest-first.
+ */
+export const getVacuumRunHistory = (_req: Request, res: Response): void => {
+    res.status(200).json({ runs: getVacuumHistory() });
 };
 
-export const replayDlqEntry = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { id } = req.params;
-    const entry = await dlqService.replay(id, req.user!.id);
-    await AuditService.logAction({
-      adminId: req.user!.id,
-      action: 'REPLAY_DLQ_ENTRY',
-      targetType: 'KAFKA_DLQ',
-      targetId: id,
-      details: { topic: entry.topic },
-      requestId: req.auditContext?.requestId,
-      ipAddress: req.auditContext?.ipAddress,
-      userAgent: req.auditContext?.userAgent,
-    });
-    res.status(200).json(entry);
-  } catch (error) {
-    const statusCode = (error as any).statusCode ?? 500;
-    res.status(statusCode).json({ error: (error as Error).message });
-  }
+/**
+ * POST /admin/db/vacuum
+ *
+ * Trigger a one-off VACUUM ANALYSE run immediately.
+ * Returns 409 if a vacuum is already running.
+ */
+export const triggerManualVacuum = async (_req: Request, res: Response): Promise<void> => {
+    if (isVacuumRunning()) {
+        res.status(409).json({ error: 'A vacuum run is already in progress' });
+        return;
+    }
+
+    try {
+        // Fire-and-forget: respond immediately so the HTTP request does not
+        // block for the duration of the vacuum. The result lands in the
+        // in-memory history and the structured log.
+        vacuumAnalyse('manual').catch((error) => {
+            logger.error('Manual vacuum run failed', { error });
+        });
+
+        res.status(202).json({ message: 'Vacuum started' });
+    } catch (error) {
+        res.status(500).json({ error: (error as Error).message });
+    }
+};
+
+/**
+ * POST /admin/webhooks/dead-letter/replay
+ *
+ * Requeues all messages from the dead-letter queue so they are retried.
+ * Accepts an optional `since` timestamp (ISO-8601) to replay only failures
+ * that were originally enqueued at or after that point.
+ *
+ * Returns the count of requeued messages.
+ * Restricted to SUPER_ADMIN (enforced at the route layer).
+ */
+export const replayDeadLetterWebhooks = async (req: Request, res: Response): Promise<void> => {
+    try {
+        const { since } = req.body as { since?: string };
+
+        let sinceDate: Date | undefined;
+        if (since !== undefined) {
+            sinceDate = new Date(since);
+            if (isNaN(sinceDate.getTime())) {
+                res.status(400).json({ error: 'since must be a valid ISO-8601 timestamp' });
+                return;
+            }
+        }
+
+        const adapter = getQueueAdapter();
+        const requeued = await adapter.replayDeadLetters(sinceDate);
+
+        await AuditService.logAction({
+            adminId: req.user!.id,
+            action: 'REPLAY_DEAD_LETTER_WEBHOOKS',
+            targetType: 'QUEUE',
+            targetId: 'dead-letter',
+            details: { since: sinceDate?.toISOString() ?? null, requeued },
+            requestId: req.auditContext?.requestId,
+            ipAddress: req.auditContext?.ipAddress,
+            userAgent: req.auditContext?.userAgent,
+        });
+
+        logger.info('Dead-letter webhook replay triggered', {
+            adminId: req.user!.id,
+            since: sinceDate?.toISOString() ?? null,
+            requeued,
+        });
+
+        res.status(200).json({ requeued });
+    } catch (error) {
+        logger.error('Dead-letter replay failed', { error });
+        res.status(500).json({ error: (error as Error).message });
+    }
+};
+
+/**
+ * PATCH /admin/matches/:matchId/result
+ *
+ * Correct a match result with idempotency-key support.
+ *
+ * - `Idempotency-Key` header is required; missing key → 400.
+ * - A second call with the same key returns the cached result (no re-apply, no
+ *   duplicate leaderboard recalculation).
+ * - A new key on the same match triggers a fresh correction.
+ * - Cached results expire after 24 hours.
+ */
+export const correctMatchResult = async (req: Request, res: Response): Promise<void> => {
+    const idempotencyKey = (req.headers['idempotency-key'] as string | undefined)?.trim() ?? '';
+
+    if (!idempotencyKey) {
+        res.status(400).json({
+            error: 'Idempotency-Key header is required',
+            code: 'MISSING_IDEMPOTENCY_KEY',
+        });
+        return;
+    }
+
+    try {
+        const { matchId } = req.params;
+        const { winnerId, scoreA, scoreB, reason } = req.body as {
+            winnerId?: string | null;
+            scoreA?: number;
+            scoreB?: number;
+            reason?: string;
+        };
+
+        const result = await matchService.correctMatchResult(
+            matchId,
+            idempotencyKey,
+            { winnerId: winnerId ?? null, scoreA, scoreB, reason },
+            req.user!.id,
+        );
+
+        const status = result.cached ? 200 : 200;
+        res.status(status).json(result);
+    } catch (error: any) {
+        const statusCode = error.statusCode ?? 500;
+        res.status(statusCode).json({ error: (error as Error).message, code: error.code });
+    }
 };

@@ -74,7 +74,16 @@ export interface QueueAdapter {
     /** Cron expression → JobName + data. Idempotent on the same expression. */
     scheduleCron<T>(expression: string, name: JobName, data: T): Promise<void>
     /** Return jobs that exhausted their retry budget so an admin can replay them. */
-    listDeadLetters(): Promise<JobPayload[]>
+    listDeadLetters(since?: Date): Promise<JobPayload[]>
+    /**
+     * Move all dead-letter messages back onto the main queue so they are
+     * retried. When `since` is provided only messages that were enqueued at or
+     * after that timestamp are requeued.  Already-present ids are not
+     * duplicated.
+     *
+     * Returns the number of messages actually requeued.
+     */
+    replayDeadLetters(since?: Date): Promise<number>
     /** Permanently drop a dead-letter row. */
     discardDeadLetter(id: string): Promise<void>
     stop(): Promise<void>
@@ -155,9 +164,59 @@ export class RedisListQueueAdapter implements QueueAdapter {
         await this.redis.set(key, JSON.stringify({ expression, name, data, registeredAt: Date.now() }))
     }
 
-    async listDeadLetters(): Promise<JobPayload[]> {
+    async listDeadLetters(since?: Date): Promise<JobPayload[]> {
         const raw = await this.redis.lrange(this.deadLetterKey(), 0, -1)
-        return raw.map((row) => JSON.parse(row) as JobPayload)
+        const all = raw.map((row) => JSON.parse(row) as JobPayload)
+        if (!since) return all
+        const sinceMs = since.getTime()
+        return all.filter((job) => job.enqueuedAt >= sinceMs)
+    }
+
+    /**
+     * Requeue dead-letter messages back onto the main queue.
+     *
+     * Deduplication: a job id that is already present in the target priority
+     * lane is not pushed again, so replaying twice never creates duplicates.
+     * The check is a linear scan of the in-flight list; acceptable because
+     * dead-letter queues are small by definition.
+     */
+    async replayDeadLetters(since?: Date): Promise<number> {
+        const raw = await this.redis.lrange(this.deadLetterKey(), 0, -1)
+        let requeued = 0
+
+        for (const row of raw) {
+            const payload = JSON.parse(row) as JobPayload
+
+            // Apply the `since` filter if provided.
+            if (since && payload.enqueuedAt < since.getTime()) continue
+
+            const targetKey = this.listKey(payload.options.priority)
+
+            // Deduplication: scan the target lane for the same id.
+            const existing = await this.redis.lrange(targetKey, 0, -1)
+            const alreadyQueued = existing.some((item) => {
+                try {
+                    return (JSON.parse(item) as JobPayload).id === payload.id
+                } catch {
+                    return false
+                }
+            })
+
+            if (alreadyQueued) continue
+
+            // Reset attempt counter and clear any delay so the job runs immediately.
+            const replayed: JobPayload = {
+                ...payload,
+                attempt: 1,
+                options: { ...payload.options, delayMs: undefined },
+            }
+
+            await this.redis.rpush(targetKey, JSON.stringify(replayed))
+            await this.redis.lrem(this.deadLetterKey(), 1, row)
+            requeued++
+        }
+
+        return requeued
     }
 
     async discardDeadLetter(id: string): Promise<void> {

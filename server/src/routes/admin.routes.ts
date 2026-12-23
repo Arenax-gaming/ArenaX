@@ -19,8 +19,10 @@ import {
     enableMaintenanceImmediately,
     disableMaintenance,
     getMaintenanceStatus,
-    listDlqEntries,
-    replayDlqEntry,
+    replayDeadLetterWebhooks,
+    getVacuumRunHistory,
+    triggerManualVacuum,
+    correctMatchResult,
 } from '../controllers/admin.controller';
 import {
     searchAuditLogs,
@@ -114,8 +116,14 @@ router.post('/maintenance/enable', restrictToScope('SYSTEM:WRITE'), enableMainte
 router.post('/maintenance/disable', restrictToScope('SYSTEM:WRITE'), disableMaintenance);
 router.get('/maintenance/status', getMaintenanceStatus);
 
-// Kafka DLQ management
-router.get('/kafka/dlq', listDlqEntries);
-router.post('/kafka/dlq/:id/replay', replayDlqEntry);
+// Dead-letter webhook replay — SUPER_ADMIN only
+router.post('/webhooks/dead-letter/replay', requireSuperAdmin, replayDeadLetterWebhooks);
+
+// Database maintenance — vacuum history and manual trigger
+router.get('/db/vacuum-history', getVacuumRunHistory);
+router.post('/db/vacuum', restrictToScope('SYSTEM:WRITE'), triggerManualVacuum);
+
+// Match result correction with idempotency-key
+router.patch('/matches/:matchId/result', restrictToScope('DISPUTES:WRITE'), correctMatchResult);
 
 export default router;
