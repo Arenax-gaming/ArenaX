@@ -67,3 +67,51 @@ describe("in-app chat", () => {
     expect(mine?.body).toBe("hi");
   });
 });
+
+describe("chat history paging (#1498)", () => {
+  const line = (id: string) => ({ id, roomId: "room:community", senderId: "u", body: id, createdAt: "" });
+  const originalFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it("requests the newest page, then pages backwards with a before cursor", async () => {
+    const { fetchChatHistory } = await import("@/lib/inAppChat");
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [{ id: "a", room_id: "room:community", sender_id: "u1", body: "hi", created_at: "t" }] }),
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const page = await fetchChatHistory({ roomId: "room:community", limit: 50 });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/chat/history?room=room%3Acommunity&limit=50");
+    expect(page).toEqual({
+      lines: [{ id: "a", roomId: "room:community", senderId: "u1", body: "hi", createdAt: "t" }],
+      hasMore: false,
+    });
+
+    await fetchChatHistory({ roomId: "room:community", before: "a", limit: 50 });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/chat/history?room=room%3Acommunity&limit=50&before=a");
+  });
+
+  it("reports more history when a full page comes back, and throws on an HTTP error", async () => {
+    const { fetchChatHistory } = await import("@/lib/inAppChat");
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [{ id: "a", body: "1" }, { id: "b", body: "2" }] }),
+    })) as unknown as typeof fetch;
+    expect((await fetchChatHistory({ roomId: "room:x", limit: 2 })).hasMore).toBe(true);
+
+    global.fetch = jest.fn(async () => ({ ok: false, status: 500, json: async () => ({}) })) as unknown as typeof fetch;
+    await expect(fetchChatHistory({ roomId: "room:x" })).rejects.toThrow("500");
+  });
+
+  it("prependOlder keeps order and drops duplicates", async () => {
+    const { prependOlder } = await import("@/lib/inAppChat");
+    const current = [line("c"), line("d")];
+    expect(prependOlder(current, [line("a"), line("b"), line("c")]).map((l) => l.id)).toEqual(["a", "b", "c", "d"]);
+    expect(prependOlder(current, [line("c")])).toBe(current);
+  });
+});
