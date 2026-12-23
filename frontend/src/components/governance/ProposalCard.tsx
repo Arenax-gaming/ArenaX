@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { formatDistanceToNow } from "date-fns";
@@ -90,6 +90,20 @@ export function ProposalCard({
   onVote,
 }: ProposalCardProps) {
   const [voteModalOpen, setVoteModalOpen] = useState(false);
+  const [now, setNow] = useState<number | null>(null);
+  const votingEndsAt = proposal.voting_ends_at
+    ? new Date(proposal.voting_ends_at).getTime()
+    : null;
+  const isActive = proposal.status === "PENDING";
+  const hasVotingDeadline =
+    votingEndsAt !== null && Number.isFinite(votingEndsAt);
+
+  useEffect(() => {
+    if (!isActive || !hasVotingDeadline) return;
+    setNow(Date.now());
+    const intervalId = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isActive, hasVotingDeadline]);
 
   const hasVoted =
     !!currentUserAddress &&
@@ -108,6 +122,30 @@ export function ProposalCard({
     no: 0,
     abstain: 0,
   };
+  const totalVotes = breakdown.yes + breakdown.no + breakdown.abstain;
+  const quorumThreshold =
+    typeof proposal.quorum_required === "number" &&
+    Number.isFinite(proposal.quorum_required) &&
+    proposal.quorum_required > 0
+      ? proposal.quorum_required
+      : null;
+  const quorumProgress =
+    quorumThreshold === null
+      ? 0
+      : Math.min((totalVotes / quorumThreshold) * 100, 100);
+  const secondsRemaining =
+    now === null || votingEndsAt === null || !Number.isFinite(votingEndsAt)
+      ? null
+      : Math.max(0, Math.floor((votingEndsAt - now) / 1000));
+  const countdown =
+    secondsRemaining === null
+      ? null
+      : [
+          Math.floor(secondsRemaining / 86400),
+          Math.floor((secondsRemaining % 86400) / 3600),
+          Math.floor((secondsRemaining % 3600) / 60),
+          secondsRemaining % 60,
+        ];
 
   const createdAgo = formatDistanceToNow(new Date(proposal.created_at), {
     addSuffix: true,
@@ -161,6 +199,46 @@ export function ProposalCard({
             no={breakdown.no}
             abstain={breakdown.abstain}
           />
+
+          {/* Quorum progress */}
+          <div className="space-y-1.5">
+            <div className="flex justify-between text-xs">
+              <span className="text-muted-foreground">Quorum</span>
+              <span className="font-medium tabular-nums">
+                {quorumThreshold !== null
+                  ? `${totalVotes} / ${quorumThreshold}`
+                  : "Threshold unavailable"}
+              </span>
+            </div>
+            {quorumThreshold !== null && (
+              <div
+                className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                role="progressbar"
+                aria-label="Quorum progress"
+                aria-valuemin={0}
+                aria-valuemax={quorumThreshold}
+                aria-valuenow={Math.min(totalVotes, quorumThreshold)}
+              >
+                <div
+                  className="h-full rounded-full bg-primary transition-all"
+                  style={{ width: `${quorumProgress}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Voting countdown */}
+          {isActive && countdown && (
+            <p
+              className="flex items-center gap-1.5 text-xs text-muted-foreground"
+              aria-live="polite"
+            >
+              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {secondsRemaining === 0
+                ? "Voting ended"
+                : `Time to vote: ${countdown[0]}d ${countdown[1]}h ${countdown[2]}m ${countdown[3]}s`}
+            </p>
+          )}
 
           {/* Already voted indicator */}
           {hasVoted && (

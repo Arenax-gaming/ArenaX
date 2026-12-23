@@ -24,6 +24,9 @@ export default function GovernanceDashboard() {
       setProposals(data as unknown as GovernanceProposal[]);
     } catch (error) {
       console.error("Failed to fetch proposals:", error);
+      setError(
+        error instanceof Error ? error.message : "Failed to fetch proposals."
+      );
     } finally {
       setLoading(false);
     }

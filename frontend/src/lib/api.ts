@@ -72,6 +72,15 @@ export interface AuthSession {
   is_current: boolean;
 }
 
+interface GovernanceProposalsPage {
+  data: Proposal[];
+  total: number;
+  page: number;
+  pageSize?: number;
+  limit?: number;
+  totalPages: number;
+}
+
 class ApiClient {
   private baseURL: string;
 
@@ -705,12 +714,27 @@ class ApiClient {
 
   // ── Governance ───────────────────────────────────────────────────────────────
 
-  async getProposals(): Promise<Proposal[]> {
-    try {
-      return await this.request<Proposal[]>("/governance");
-    } catch {
-      return [];
-    }
+  getProposals(): Promise<Proposal[]>;
+  getProposals(params: {
+    status: string;
+    page: number;
+    limit: number;
+  }): Promise<Proposal[] | GovernanceProposalsPage>;
+  async getProposals(params?: {
+    status: string;
+    page: number;
+    limit: number;
+  }): Promise<Proposal[] | GovernanceProposalsPage> {
+    if (!params) return this.request<Proposal[]>("/governance");
+    const { status, page, limit } = params;
+    const searchParams = new URLSearchParams({
+      status,
+      page: String(page),
+      limit: String(limit),
+    });
+    return this.request<Proposal[] | GovernanceProposalsPage>(
+      `/governance?${searchParams.toString()}`
+    );
   }
 
   async getProposal(id: string): Promise<Proposal> {

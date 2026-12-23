@@ -11,7 +11,7 @@ interface VoteBreakdownChartProps {
 }
 
 /**
- * Horizontal stacked bar showing yes / no / abstain proportions.
+ * Horizontal stacked bar showing for / against / abstain proportions.
  * Pure CSS — no recharts dependency for this small widget.
  */
 export function VoteBreakdownChart({
@@ -28,14 +28,14 @@ export function VoteBreakdownChart({
 
   const segments = [
     {
-      label: "Yes",
+      label: "For",
       count: yes,
       pct: yesPct,
       bg: "bg-green-500",
       text: "text-green-600 dark:text-green-400",
     },
     {
-      label: "No",
+      label: "Against",
       count: no,
       pct: noPct,
       bg: "bg-red-500",
@@ -56,7 +56,7 @@ export function VoteBreakdownChart({
       <div
         className="flex h-4 w-full overflow-hidden rounded-full bg-muted"
         role="img"
-        aria-label={`Vote breakdown: ${yes} yes, ${no} no, ${abstain} abstain`}
+        aria-label={`Vote breakdown: ${yes} for, ${no} against, ${abstain} abstain`}
       >
         {total === 0 ? (
           <div className="h-full w-full bg-muted" />
