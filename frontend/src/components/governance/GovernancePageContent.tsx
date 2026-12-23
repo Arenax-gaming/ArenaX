@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { Scale, AlertCircle } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { EmptyState } from "@/components/common/EmptyState";
@@ -10,7 +10,6 @@ import { ListItemSkeleton } from "@/components/common/PageSkeleton";
 import { useAuth } from "@/hooks/useAuth";
 import { useProposals, useVoteOnProposal } from "@/hooks/useGovernance";
 import type { Proposal, ProposalTab, VoteChoice } from "@/types/governance";
-import { statusToTab } from "@/types/governance";
 
 // ---------------------------------------------------------------------------
 // Tab config
@@ -18,8 +17,8 @@ import { statusToTab } from "@/types/governance";
 
 const TABS: { id: ProposalTab; label: string }[] = [
   { id: "active", label: "Active" },
-  { id: "passed", label: "Passed" },
-  { id: "failed", label: "Failed" },
+  { id: "pending", label: "Pending" },
+  { id: "completed", label: "Completed" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -28,39 +27,19 @@ const TABS: { id: ProposalTab; label: string }[] = [
 
 export function GovernancePageContent() {
   const { user } = useAuth();
-  const { data: proposals, isLoading, isError, refetch } = useProposals();
+  const activeProposals = useProposals("active");
+  const pendingProposals = useProposals("pending");
+  const completedProposals = useProposals("completed");
   const voteMutation = useVoteOnProposal();
 
   const [activeTab, setActiveTab] = useState<ProposalTab>("active");
   const [voteError, setVoteError] = useState<string | null>(null);
 
-  // Group proposals by tab
-  const grouped = useMemo<Record<ProposalTab, Proposal[]>>(() => {
-    const base: Record<ProposalTab, Proposal[]> = {
-      active: [],
-      passed: [],
-      failed: [],
-    };
-    if (!proposals) return base;
-    for (const p of proposals) {
-      base[statusToTab(p.status)].push(p);
-    }
-    // Active: most recent first; others: most-recently-executed first
-    base.active.sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-    );
-    base.passed.sort(
-      (a, b) =>
-        new Date(b.executed_at ?? b.created_at).getTime() -
-        new Date(a.executed_at ?? a.created_at).getTime()
-    );
-    base.failed.sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-    );
-    return base;
-  }, [proposals]);
-
-  const visibleProposals = grouped[activeTab];
+  const proposalQueries = {
+    active: activeProposals,
+    pending: pendingProposals,
+    completed: completedProposals,
+  };
 
   // ---------------------------------------------------------------------------
   // Handlers
@@ -135,9 +114,9 @@ export function GovernancePageContent() {
           >
             {tab.label}
             {/* Count badge — only show when loaded */}
-            {!isLoading && proposals && (
+            {proposalQueries[tab.id].total > 0 && (
               <span className="ml-0.5 text-xs bg-muted-foreground/20 px-2 py-0.5 rounded-full tabular-nums">
-                {grouped[tab.id].length}
+                {proposalQueries[tab.id].total}
               </span>
             )}
           </button>
@@ -162,48 +141,64 @@ export function GovernancePageContent() {
         </div>
       )}
 
-      {/* Tab panel */}
-      <section
-        role="tabpanel"
-        id={`tabpanel-${activeTab}`}
-        aria-labelledby={`tab-${activeTab}`}
-      >
-        {isError ? (
-          <PageError
-            title="Failed to load proposals"
-            message="We couldn't fetch governance proposals. Check your connection and try again."
-            onRetry={() => refetch()}
-          />
-        ) : isLoading ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <ListItemSkeleton key={i} />
-            ))}
-          </div>
-        ) : visibleProposals.length === 0 ? (
-          <EmptyState
-            icon={Scale}
-            title={`No ${activeTab} proposals`}
-            description={
-              activeTab === "active"
-                ? "There are no active proposals right now. Check back later."
-                : `No proposals have ${activeTab === "passed" ? "passed" : "failed"} yet.`
-            }
-          />
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {visibleProposals.map((proposal) => (
-              <ProposalCard
-                key={proposal.id}
-                proposal={proposal}
-                isAuthenticated={!!user}
-                currentUserAddress={user?.id}
-                onVote={handleVote}
+      {TABS.map((tab) => {
+        const query = proposalQueries[tab.id];
+        const isCurrentTab = activeTab === tab.id;
+        return (
+          <section
+            key={tab.id}
+            role="tabpanel"
+            id={`tabpanel-${tab.id}`}
+            aria-labelledby={`tab-${tab.id}`}
+            hidden={!isCurrentTab}
+          >
+            {query.isError ? (
+              <PageError
+                title="Failed to load proposals"
+                message="We couldn't fetch governance proposals. Check your connection and try again."
+                onRetry={() => query.refetch()}
               />
-            ))}
-          </div>
-        )}
-      </section>
+            ) : query.isLoading ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <ListItemSkeleton key={i} />
+                ))}
+              </div>
+            ) : query.data.length === 0 ? (
+              <EmptyState
+                icon={Scale}
+                title={`No ${tab.label.toLowerCase()} proposals`}
+                description={`There are no ${tab.label.toLowerCase()} proposals right now. Check back later.`}
+              />
+            ) : (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {query.data.map((proposal) => (
+                    <ProposalCard
+                      key={proposal.id}
+                      proposal={proposal}
+                      isAuthenticated={!!user}
+                      currentUserAddress={user?.id}
+                      onVote={handleVote}
+                    />
+                  ))}
+                </div>
+                {query.hasNextPage && (
+                  <div className="mt-6 flex justify-center">
+                    <Button
+                      variant="outline"
+                      onClick={query.goToNext}
+                      disabled={query.isFetching}
+                    >
+                      {query.isFetching ? "Loading..." : "Load more"}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        );
+      })}
     </div>
   );
 }

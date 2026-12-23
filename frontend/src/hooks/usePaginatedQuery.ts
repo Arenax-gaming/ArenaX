@@ -59,6 +59,8 @@ export interface UsePaginatedQueryOptions<T> {
   initialPage?: number;
   /** Whether to prefetch the next page in the background (default true). */
   prefetchNext?: boolean;
+  /** Include cached pages before the current page in the returned data. */
+  appendPages?: boolean;
   /** Extra TanStack Query options forwarded to useQuery. */
   queryOptions?: Omit<
     UseQueryOptions<PaginatedResponse<T>>,
@@ -118,6 +120,7 @@ export function usePaginatedQuery<T>({
   pageSize = 20,
   initialPage = 1,
   prefetchNext = true,
+  appendPages = false,
   queryOptions = {},
 }: UsePaginatedQueryOptions<T>): UsePaginatedQueryResult<T> {
   const [page, setPage] = useState(initialPage);
@@ -189,9 +192,21 @@ export function usePaginatedQuery<T>({
 
   const isFirstPage = page === 1;
   const isLastPage = page >= totalPages;
+  const data = appendPages
+    ? Array.from({ length: page }, (_, index) => {
+        const pageNumber = index + 1;
+        const pageData = queryClient.getQueryData<PaginatedResponse<T>>([
+          ...(Array.isArray(queryKey) ? queryKey : [queryKey]),
+          pageNumber,
+          pageSize,
+        ]);
+        if (pageData) return pageData.data;
+        return query.data?.page === pageNumber ? query.data.data : [];
+      }).flat()
+    : query.data?.data ?? [];
 
   return {
-    data: query.data?.data ?? [],
+    data,
     total: query.data?.total ?? 0,
     page,
     pageSize,
