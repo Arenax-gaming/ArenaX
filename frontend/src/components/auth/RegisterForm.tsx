@@ -144,7 +144,7 @@ export function RegisterForm({ className }: RegisterFormProps) {
                   </FormControl>
                   {usernameStatus === "checking" && (
                     <Loader2
-                      className="absolute right-2 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin text-muted-foreground"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 h-4 w-4 motion-safe:animate-spin text-muted-foreground"
                       aria-hidden="true"
                     />
                   )}

@@ -40,20 +40,20 @@ function FriendsListSkeleton({ compact = false }: { compact?: boolean }) {
     <Card>
       <CardHeader className="pb-3">
         <div className="flex items-center justify-between">
-          <div className="h-4 w-32 bg-muted rounded animate-pulse" />
-          <div className="h-7 w-7 bg-muted rounded animate-pulse" />
+          <div className="h-4 w-32 bg-muted rounded motion-safe:animate-pulse" />
+          <div className="h-7 w-7 bg-muted rounded motion-safe:animate-pulse" />
         </div>
       </CardHeader>
       <CardContent className="p-0">
         <div className="divide-y">
           {Array.from({ length: count }).map((_, i) => (
             <div key={i} className="flex items-center gap-3 px-6 py-2.5">
-              <div className="h-8 w-8 rounded-full bg-muted animate-pulse shrink-0" />
+              <div className="h-8 w-8 rounded-full bg-muted motion-safe:animate-pulse shrink-0" />
               <div className="flex-1 space-y-1.5">
-                <div className="h-3 w-24 bg-muted rounded animate-pulse" />
-                <div className="h-3 w-14 bg-muted rounded animate-pulse" />
+                <div className="h-3 w-24 bg-muted rounded motion-safe:animate-pulse" />
+                <div className="h-3 w-14 bg-muted rounded motion-safe:animate-pulse" />
               </div>
-              <div className="h-3 w-10 bg-muted rounded animate-pulse" />
+              <div className="h-3 w-10 bg-muted rounded motion-safe:animate-pulse" />
             </div>
           ))}
         </div>

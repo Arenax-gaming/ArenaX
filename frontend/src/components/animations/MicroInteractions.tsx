@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { useReducedMotion } from "@/hooks/useReducedMotion";
 
 export const hoverScale = {
   whileHover: { scale: 1.03 },
@@ -39,12 +40,22 @@ interface MotionCardProps {
 }
 
 export function MotionCard({ children, className }: MotionCardProps) {
+  const prefersReducedMotion = useReducedMotion();
+
   return (
     <motion.div
       className={className}
-      whileHover={{ y: -2, boxShadow: "0 8px 24px rgba(0,0,0,0.12)" }}
-      whileTap={{ scale: 0.99 }}
-      transition={{ type: "spring", stiffness: 300, damping: 20 }}
+      whileHover={
+        prefersReducedMotion
+          ? undefined
+          : { y: -2, boxShadow: "0 8px 24px rgba(0,0,0,0.12)" }
+      }
+      whileTap={prefersReducedMotion ? undefined : { scale: 0.99 }}
+      transition={
+        prefersReducedMotion
+          ? { duration: 0 }
+          : { type: "spring", stiffness: 300, damping: 20 }
+      }
     >
       {children}
     </motion.div>
@@ -58,12 +69,18 @@ interface MotionButtonProps {
 }
 
 export function MotionButton({ children, className, onClick }: MotionButtonProps) {
+  const prefersReducedMotion = useReducedMotion();
+
   return (
     <motion.button
       className={className}
-      whileHover={{ scale: 1.02 }}
-      whileTap={{ scale: 0.97 }}
-      transition={{ type: "spring", stiffness: 400, damping: 17 }}
+      whileHover={prefersReducedMotion ? undefined : { scale: 1.02 }}
+      whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+      transition={
+        prefersReducedMotion
+          ? { duration: 0 }
+          : { type: "spring", stiffness: 400, damping: 17 }
+      }
       onClick={onClick}
     >
       {children}

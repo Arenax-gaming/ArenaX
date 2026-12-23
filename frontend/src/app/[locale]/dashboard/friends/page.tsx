@@ -50,7 +50,7 @@ export default function FriendsPage() {
   ];
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-300">
+    <div className="space-y-6 motion-safe:animate-in fade-in duration-300">
       <h1 className="text-2xl font-black tracking-tight">Friends</h1>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

@@ -26,7 +26,7 @@ const VoteBreakdownChart = dynamic(
   () => import("./VoteBreakdownChart").then((m) => m.VoteBreakdownChart),
   {
     ssr: false,
-    loading: () => <div className="h-6 w-full animate-pulse rounded bg-muted" />,
+    loading: () => <div className="h-6 w-full motion-safe:animate-pulse rounded bg-muted" />,
   },
 );
 

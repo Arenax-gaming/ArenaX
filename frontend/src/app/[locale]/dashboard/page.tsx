@@ -23,7 +23,7 @@ function StatsSkeleton() {
   return (
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       {Array.from({ length: 4 }).map((_, i) => (
-        <div key={i} className="h-28 bg-muted animate-pulse rounded-lg" />
+        <div key={i} className="h-28 bg-muted motion-safe:animate-pulse rounded-lg" />
       ))}
     </div>
   );
@@ -77,7 +77,7 @@ export default function DashboardPage() {
 
   return (
     <RouteGuard requirement="verified">
-    <div className="space-y-6 animate-in fade-in duration-300">
+    <div className="space-y-6 motion-safe:animate-in fade-in duration-300">
       {/* Welcome header */}
       <div className="flex items-center gap-4">
         <div className="h-12 w-12 rounded-full bg-muted border-2 border-primary/20 overflow-hidden flex items-center justify-center shrink-0">

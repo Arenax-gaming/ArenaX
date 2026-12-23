@@ -26,7 +26,7 @@ const QRCode = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="h-40 w-40 animate-pulse rounded-md bg-muted" aria-hidden="true" />
+      <div className="h-40 w-40 motion-safe:animate-pulse rounded-md bg-muted" aria-hidden="true" />
     ),
   },
 );
@@ -577,7 +577,7 @@ export function DepositModal({
           {depositState === "verifying" && (
             <div className="space-y-4 py-3 text-center" role="status" aria-live="polite">
               <div className="flex justify-center">
-                <RefreshCw className="h-10 w-10 text-primary animate-spin" />
+                <RefreshCw className="h-10 w-10 text-primary motion-safe:animate-spin" />
               </div>
               <div className="space-y-1">
                 <p className="text-base font-semibold text-foreground">
