@@ -156,6 +156,93 @@ fn test_no_whitelist_allows_any_player() {
     assert_eq!(s.tournament.get_participants(&s.tournament_id).len(), 1);
 }
 
+#[contract]
+struct TestCollection;
+
+#[contractimpl]
+impl TestCollection {
+    pub fn balance(env: Env, owner: Address) -> u32 {
+        u32::from(env.storage().instance().has(&owner))
+    }
+}
+
+#[test]
+fn nft_gate_checks_each_players_balance_and_emits_passed() {
+    let s = setup();
+    let id = s.tournament_id;
+    let collection = s.env.register(TestCollection, ());
+    assert!(s
+        .tournament
+        .mock_auths(&[])
+        .try_set_nft_contract(&id, &Some(collection.clone()))
+        .is_err());
+    s.tournament
+        .set_nft_contract(&id, &Some(collection.clone()));
+    assert_eq!(
+        s.tournament.get_tournament(&id).nft_contract,
+        Some(collection.clone())
+    );
+
+    let non_holder = Address::generate(&s.env);
+    assert_eq!(
+        s.tournament.try_register_player(&id, &non_holder, &0),
+        Err(Ok(soroban_sdk::Error::from(NftGateError::NftGateFailed)))
+    );
+    assert!(s.tournament.get_participants(&id).is_empty());
+
+    for _ in 0..2 {
+        let holder = Address::generate(&s.env);
+        s.env.as_contract(&collection, || {
+            s.env.storage().instance().set(&holder, &true);
+        });
+        s.tournament.register_player(&id, &holder, &0);
+        assert!(last_event_topic_is(&s, "nft_gate_passed"));
+        assert!(s.tournament.get_participants(&id).contains(&holder));
+    }
+    assert!(s.tournament.try_set_nft_contract(&id, &None).is_err());
+}
+
+#[test]
+fn nft_gate_handles_signed_balances_and_failed_token_calls() {
+    let s = setup();
+    let id = s.tournament_id;
+    let player = Address::generate(&s.env);
+    let missing_contract = Address::generate(&s.env);
+    s.tournament.set_nft_contract(&id, &Some(missing_contract));
+    assert_eq!(
+        s.tournament.try_register_player(&id, &player, &0),
+        Err(Ok(soroban_sdk::Error::from(NftGateError::NftGateFailed)))
+    );
+    s.tournament.set_nft_contract(&id, &None);
+    assert_eq!(s.tournament.get_tournament(&id).nft_contract, None);
+
+    let admin = Address::generate(&s.env);
+    let token = s.env.register_stellar_asset_contract_v2(admin).address();
+    soroban_sdk::token::StellarAssetClient::new(&s.env, &token).mint(&player, &1);
+    s.tournament.set_nft_contract(&id, &Some(token));
+    s.tournament.register_player(&id, &player, &0);
+    assert!(last_event_topic_is(&s, "nft_gate_passed"));
+}
+
+#[test]
+fn legacy_tournament_without_nft_field_allows_registration() {
+    let s = setup();
+    let id = s.tournament_id;
+    s.env.as_contract(&s.tournament.address, || {
+        let storage = s.env.storage().persistent();
+        let key = DataKey::Tournament(id);
+        let mut stored: Map<Symbol, Val> = storage.get(&key).unwrap();
+        stored.remove(Symbol::new(&s.env, "nft_contract"));
+        storage.set(&key, &stored);
+    });
+
+    assert_eq!(s.tournament.get_tournament(&id).nft_contract, None);
+    let player = Address::generate(&s.env);
+    s.tournament.register_player(&id, &player, &0);
+    assert!(last_event_topic_is(&s, "fee_tier_validated"));
+    assert_eq!(s.tournament.get_participants(&id), vec![&s.env, player]);
+}
+
 #[test]
 fn test_whitelisted_player_can_register() {
     let s = setup();
