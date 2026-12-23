@@ -19,10 +19,22 @@ import { EloPoint } from "@/types/user";
 
 const ELO_BASELINE = 1200;
 
+/** Which extreme (if any) an ELO point represents, for custom dot styling (#1490). */
+export type EloExtremeKind = "max" | "min" | "normal";
+
+export function getEloExtremeKind(
+  elo: number,
+  extremes: { maxPoint: EloPoint | null; minPoint: EloPoint | null },
+): EloExtremeKind {
+  if (extremes.maxPoint && elo === extremes.maxPoint.elo) return "max";
+  if (extremes.minPoint && elo === extremes.minPoint.elo) return "min";
+  return "normal";
+}
+
 const DATE_RANGE_OPTIONS: { value: EloDateRange; label: string }[] = [
   { value: "7d", label: "Last 7 days" },
   { value: "30d", label: "Last 30 days" },
-  { value: "season", label: "This Season" },
+  { value: "season", label: "Last 3 months" },
   { value: "all", label: "All Time" },
 ];
 
@@ -50,6 +62,58 @@ export function EloChart({ games = [], defaultGame, initialData }: EloChartProps
     const pad = Math.max(40, Math.round((max - min) * 0.1));
     return [min - pad, max + pad];
   }, [points]);
+
+  const extremes = useMemo(() => {
+    if (points.length === 0) return { maxPoint: null, minPoint: null };
+    let maxPoint = points[0];
+    let minPoint = points[0];
+    for (const point of points) {
+      if (point.elo > maxPoint.elo) maxPoint = point;
+      if (point.elo < minPoint.elo) minPoint = point;
+    }
+    return { maxPoint, minPoint };
+  }, [points]);
+
+  const formatDate = (value: string) =>
+    new Date(value).toLocaleDateString("en-US", {
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    });
+
+  const chartDescription =
+    points.length === 0 || !extremes.maxPoint || !extremes.minPoint
+      ? "ELO history chart. No data available."
+      : `ELO history chart showing ${points.length} ${points.length === 1 ? "point" : "points"} ` +
+        `from ${formatDate(points[0].date)} to ${formatDate(points[points.length - 1].date)}. ` +
+        `Highest ELO ${extremes.maxPoint.elo} on ${formatDate(extremes.maxPoint.date)}; ` +
+        `lowest ELO ${extremes.minPoint.elo} on ${formatDate(extremes.minPoint.date)}.`;
+
+  // Custom dots (#1490): highest/lowest points get distinct, larger markers.
+  const renderEloDot = (props: { cx?: number; cy?: number; payload?: EloPoint }) => {
+    const { cx, cy, payload } = props;
+    if (typeof cx !== "number" || typeof cy !== "number" || !payload) return null;
+    const kind = getEloExtremeKind(payload.elo, extremes);
+    const isMax = kind === "max";
+    const isMin = kind === "min";
+    const key = `${payload.date}-${payload.elo}`;
+    if (isMax || isMin) {
+      return (
+        <g key={key} className={isMax ? "elo-dot-max" : "elo-dot-min"}>
+          <circle
+            cx={cx}
+            cy={cy}
+            r={7}
+            fill="none"
+            stroke={isMax ? "#16a34a" : "#dc2626"}
+            strokeWidth={2}
+          />
+          <circle cx={cx} cy={cy} r={3.5} fill={isMax ? "#16a34a" : "#dc2626"} />
+        </g>
+      );
+    }
+    return <circle key={key} cx={cx} cy={cy} r={4} fill="hsl(var(--primary))" />;
+  };
 
   return (
     <Card className="col-span-1 lg:col-span-2">
@@ -98,7 +162,11 @@ export function EloChart({ games = [], defaultGame, initialData }: EloChartProps
         </div>
       </CardHeader>
       <CardContent>
-        <div className="relative h-[300px] w-full mt-4">
+        <div
+          className="relative h-[300px] w-full mt-4"
+          role="img"
+          aria-label={chartDescription}
+        >
           {/* Skeleton overlay while a filter change is loading — never a blank chart (#1096) */}
           {isFetching && (
             <div
@@ -176,7 +244,7 @@ export function EloChart({ games = [], defaultGame, initialData }: EloChartProps
                   dataKey="elo"
                   stroke="hsl(var(--primary))"
                   strokeWidth={3}
-                  dot={{ fill: "hsl(var(--primary))", r: 4 }}
+                  dot={renderEloDot}
                   activeDot={{ r: 6, strokeWidth: 0 }}
                   animationDuration={1500}
                   isAnimationActive={!isFetching}
@@ -185,6 +253,25 @@ export function EloChart({ games = [], defaultGame, initialData }: EloChartProps
             </ResponsiveContainer>
           )}
         </div>
+
+        {/* Screen-reader data table fallback (#1490): same points the chart plots. */}
+        <table className="sr-only">
+          <caption>ELO history data</caption>
+          <thead>
+            <tr>
+              <th scope="col">Date</th>
+              <th scope="col">ELO</th>
+            </tr>
+          </thead>
+          <tbody>
+            {points.map((point) => (
+              <tr key={`${point.date}-${point.elo}`}>
+                <td>{formatDate(point.date)}</td>
+                <td>{point.elo}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </CardContent>
     </Card>
   );
