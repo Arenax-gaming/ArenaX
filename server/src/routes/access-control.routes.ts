@@ -4,6 +4,9 @@ import { defaultAccessControlService } from '../services/access-control.service'
 import { AuthenticatedUser } from '../types/auth.types';
 import { Permission } from '../middleware/rbac.middleware';
 import { HttpError } from '../utils/http-error';
+import { z } from 'zod';
+import { validate } from '../middleware/validate.middleware';
+import { accessControlAuditQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
@@ -107,13 +110,10 @@ router.get(
 router.get(
     '/audit',
     restrictToScope('SYSTEM:READ'),
+    validate({ query: accessControlAuditQuery }),
     (req: Request, res: Response) => {
-        const { actorId, action, limit } = req.query;
-        const entries = defaultAccessControlService.getAuditLog({
-            actorId: actorId as string,
-            action: action as string,
-            limit: limit ? parseInt(limit as string, 10) : undefined,
-        });
+        const { actorId, action, limit } = req.query as unknown as z.infer<typeof accessControlAuditQuery>;
+        const entries = defaultAccessControlService.getAuditLog({ actorId, action, limit });
         res.json({ entries, count: entries.length });
     }
 );

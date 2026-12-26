@@ -4,15 +4,10 @@
 
 import { Request, Response, NextFunction } from 'express';
 import { defaultSearchService, SearchableEntity } from '../services/search.service';
+import { z } from 'zod';
+import { autocompleteQuery, searchQuery } from '../schemas/query.schemas';
 
 const VALID_ENTITIES = new Set<SearchableEntity>(['user', 'tournament', 'match', 'achievement']);
-
-const parseEntities = (raw: unknown): SearchableEntity[] | undefined => {
-    if (!raw) return undefined;
-    const arr = Array.isArray(raw) ? raw : String(raw).split(',');
-    const filtered = arr.filter((e) => VALID_ENTITIES.has(e as SearchableEntity)) as SearchableEntity[];
-    return filtered.length > 0 ? filtered : undefined;
-};
 
 export class SearchController {
     constructor(private readonly svc = defaultSearchService) {}
@@ -22,26 +17,11 @@ export class SearchController {
      */
     async search(req: Request, res: Response, next: NextFunction): Promise<void> {
         try {
-            const query = String(req.query['q'] ?? '').trim();
-            if (!query) {
-                res.status(400).json({ error: 'q is required' });
-                return;
-            }
-
-            const page = Math.max(1, parseInt(String(req.query['page'] ?? '1'), 10) || 1);
-            const pageSize = Math.min(
-                100,
-                Math.max(1, parseInt(String(req.query['pageSize'] ?? '20'), 10) || 20),
-            );
-            const highlight = req.query['highlight'] === 'true';
-            const entities = parseEntities(req.query['entity']);
-            const tags = req.query['tags']
-                ? String(req.query['tags']).split(',').filter(Boolean)
-                : undefined;
+            const { q: query, entity, tags, page, pageSize, highlight = false } = req.query as unknown as z.infer<typeof searchQuery>;
 
             const result = await this.svc.search({
                 query,
-                filters: { entity: entities, tags },
+                filters: { entity, tags },
                 page,
                 pageSize,
                 highlight,
@@ -58,13 +38,8 @@ export class SearchController {
      */
     async autocomplete(req: Request, res: Response, next: NextFunction): Promise<void> {
         try {
-            const prefix = String(req.query['q'] ?? '').trim();
-            if (!prefix) {
-                res.status(400).json({ error: 'q is required' });
-                return;
-            }
-            const entity = parseEntities(req.query['entity'])?.[0];
-            const result = await this.svc.autocomplete(prefix, entity);
+            const { q: prefix, entity } = req.query as unknown as z.infer<typeof autocompleteQuery>;
+            const result = await this.svc.autocomplete(prefix, entity?.[0]);
             res.status(200).json(result);
         } catch (err) {
             next(err);

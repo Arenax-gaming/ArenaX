@@ -11,11 +11,13 @@ import { Router } from 'express';
 import { authenticateJWT } from '../middleware/auth.middleware';
 import { publicRateLimiter } from '../middleware/rate-limit.middleware';
 import searchController from '../controllers/search.controller';
+import { validate } from '../middleware/validate.middleware';
+import { autocompleteQuery, searchQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
-router.get('/', publicRateLimiter, searchController.search.bind(searchController));
-router.get('/autocomplete', publicRateLimiter, searchController.autocomplete.bind(searchController));
+router.get('/', publicRateLimiter, validate({ query: searchQuery }), searchController.search.bind(searchController));
+router.get('/autocomplete', publicRateLimiter, validate({ query: autocompleteQuery }), searchController.autocomplete.bind(searchController));
 router.post('/index', authenticateJWT, searchController.indexDocument.bind(searchController));
 router.get('/analytics', authenticateJWT, searchController.getAnalytics.bind(searchController));
 

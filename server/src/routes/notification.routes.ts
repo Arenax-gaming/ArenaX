@@ -8,10 +8,12 @@ import {
   deleteNotification,
 } from '../controllers/notification.controller';
 import { authenticateJWT } from '../middleware/auth.middleware';
+import { validate } from '../middleware/validate.middleware';
+import { listNotificationsQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
-router.get('/', authenticateJWT, getNotifications);
+router.get('/', authenticateJWT, validate({ query: listNotificationsQuery }), getNotifications);
 router.post('/:id/read', authenticateJWT, markAsRead);
 router.get('/preferences', authenticateJWT, getMyPreferences);
 router.post('/preferences', authenticateJWT, updatePreferences);

@@ -2,17 +2,15 @@ import { Request, Response } from 'express';
 import { KycService } from '../services/kyc.service';
 import { AuditService } from '../services/audit.service';
 import { KycStatus } from '@prisma/client';
+import { z } from 'zod';
+import { listKycReviewsQuery } from '../schemas/query.schemas';
 
 const kycService = new KycService();
 
 export const listKycReviews = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { status, limit, offset } = req.query;
-        const result = await kycService.listReviews({
-            status: status as KycStatus,
-            limit: Number(limit) || 20,
-            offset: Number(offset) || 0
-        });
+        const { status, limit, offset } = req.query as unknown as z.infer<typeof listKycReviewsQuery>;
+        const result = await kycService.listReviews({ status, limit, offset });
         res.status(200).json(result);
     } catch (error) {
         res.status(500).json({ error: (error as Error).message });

@@ -8,6 +8,9 @@ import {
   trackApiUsage,
 } from '../middleware/api-gateway.middleware';
 import { HttpError } from '../utils/http-error';
+import { z } from 'zod';
+import { validate } from '../middleware/validate.middleware';
+import { publicTournamentsQuery } from '../schemas/query.schemas';
 
 /**
  * Third-party API authenticated with scoped API keys (#1420).
@@ -52,10 +55,10 @@ export function createPublicApiRouter(deps: PublicApiDeps): Router {
   router.get(
     '/tournaments',
     requireApiScopes('read:tournaments'),
+    validate({ query: publicTournamentsQuery }),
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const page = req.query.page ? Number(req.query.page) : undefined;
-        const limit = req.query.limit ? Math.min(Number(req.query.limit), 100) : undefined;
+        const { page, limit } = req.query as unknown as z.infer<typeof publicTournamentsQuery>;
         res.json(await deps.tournaments.listTournaments({ page, limit }));
       } catch (err) {
         next(err);

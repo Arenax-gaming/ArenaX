@@ -2,11 +2,13 @@ import { Router } from 'express';
 import tournamentController from '../controllers/tournament.controller';
 import { authenticateJWT, requireEmailVerified } from '../middleware/auth.middleware';
 import { publicRateLimiter, paymentRateLimiter } from '../middleware/rate-limit.middleware';
+import { validate } from '../middleware/validate.middleware';
+import { listTournamentsQuery } from '../schemas/query.schemas';
 
 const router: Router = Router();
 
 // Public routes
-router.get('/', publicRateLimiter, tournamentController.listTournaments.bind(tournamentController));
+router.get('/', publicRateLimiter, validate({ query: listTournamentsQuery }), tournamentController.listTournaments.bind(tournamentController));
 router.get('/:id', publicRateLimiter, tournamentController.getTournament.bind(tournamentController));
 router.get('/:id/bracket', publicRateLimiter, tournamentController.getBracket.bind(tournamentController));
 router.get('/:id/standings', publicRateLimiter, tournamentController.getStandings.bind(tournamentController));
