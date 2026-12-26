@@ -31,11 +31,15 @@ export interface Proposal {
   created_at: string;
   /** ISO datetime — earliest time the proposal can be executed */
   execute_after?: string;
+  /** ISO datetime — end of the proposal's voting period */
+  voting_ends_at?: string;
   executed_at?: string;
   /** Last on-chain transaction hash */
   last_chain_tx?: string;
   /** Approval / vote count (from view v_governance_proposals_with_approvals) */
   approval_count?: number;
+  /** Number of approvals required to reach quorum */
+  quorum_required?: number;
   /** Ordered list of approver Stellar addresses */
   approvers?: string[];
 
@@ -56,11 +60,11 @@ export interface CreateProposalDto {
   execute_after?: number;
 }
 
-export type ProposalTab = "active" | "passed" | "failed";
+export type ProposalTab = "active" | "pending" | "completed";
 
 export const PROPOSAL_STATUS_LABELS: Record<ProposalStatus, string> = {
   PENDING: "Active",
-  APPROVED: "Passed",
+  APPROVED: "Pending",
   EXECUTED: "Executed",
   CANCELLED: "Cancelled",
   FAILED: "Failed",
@@ -68,14 +72,20 @@ export const PROPOSAL_STATUS_LABELS: Record<ProposalStatus, string> = {
 
 /** Maps a DB status to the tab it belongs to */
 export function statusToTab(status: ProposalStatus): ProposalTab {
-  if (status === "PENDING" || status === "APPROVED") return "active";
-  if (status === "EXECUTED") return "passed";
-  return "failed";
+  if (status === "PENDING") return "active";
+  if (status === "APPROVED") return "pending";
+  return "completed";
 }
 
 /** Whether voting should be enabled for a proposal */
 export function isVotable(proposal: Proposal): boolean {
   if (proposal.status !== "PENDING") return false;
+  if (
+    proposal.voting_ends_at &&
+    new Date(proposal.voting_ends_at) <= new Date()
+  ) {
+    return false;
+  }
   if (proposal.execute_after) {
     return new Date(proposal.execute_after) > new Date();
   }

@@ -112,7 +112,7 @@ export function TeamRosterBuilder({
           </h4>
           {isLoading && (
             <div className="flex items-center gap-2 p-3 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Loading friends…
+              <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> Loading friends…
             </div>
           )}
           {isError && (

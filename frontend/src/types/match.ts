@@ -178,6 +178,14 @@ export interface SpectatorUpdate {
   timestamp: number;
 }
 
+/** Point-in-time score event received over the spectator WebSocket (`currentScore`) */
+export interface SpectatorScore {
+  id: string;
+  scorePlayer1: number;
+  scorePlayer2: number;
+  timestamp: number;
+}
+
 /** State of the spectator WebSocket connection */
 export type SpectatorConnectionStatus =
   | "idle"

@@ -293,7 +293,7 @@ export function PlayerAnalyticsDashboard({ playerId }: PlayerAnalyticsDashboardP
         {isLoading && rows.length === 0 ? (
           <div className="space-y-2" aria-hidden="true">
             {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-8 animate-pulse rounded bg-gray-900" />
+              <div key={i} className="h-8 motion-safe:animate-pulse rounded bg-gray-900" />
             ))}
           </div>
         ) : rows.length === 0 ? (

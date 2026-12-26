@@ -125,7 +125,7 @@ export function UnlockAnimation({ achievement, onClose }: UnlockAnimationProps) 
               {[...Array(6)].map((_, i) => (
                 <span
                   key={i}
-                  className="absolute text-lg animate-ping"
+                  className="absolute text-lg motion-safe:animate-ping"
                   style={{
                     top: `${10 + i * 15}%`,
                     left: `${5 + i * 16}%`,

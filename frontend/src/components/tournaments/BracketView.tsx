@@ -441,7 +441,7 @@ function MatchStatus({ status }: { status: BracketMatch["status"] }) {
   const statusConfig = {
     pending: { label: "Pending", color: "text-muted-foreground" },
     ready: { label: "Starting Soon", color: "text-blue-500" },
-    in_progress: { label: "Live", color: "text-success animate-pulse" },
+    in_progress: { label: "Live", color: "text-success motion-safe:animate-pulse" },
     completed: { label: "Finished", color: "text-purple-500" },
     disputed: { label: "Disputed", color: "text-destructive" },
   };

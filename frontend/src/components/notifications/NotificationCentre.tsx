@@ -270,7 +270,7 @@ export function NotificationCentre({ className }: NotificationCentreProps) {
           role="dialog"
           aria-modal="false"
           aria-label="Notifications"
-          className="absolute right-0 top-12 z-50 w-80 rounded-xl border border-border bg-card shadow-xl sm:w-96 animate-in fade-in-0 zoom-in-95"
+          className="absolute right-0 top-12 z-50 w-80 rounded-xl border border-border bg-card shadow-xl sm:w-96 motion-safe:animate-in fade-in-0 zoom-in-95"
         >
           {/* Header */}
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
@@ -298,7 +298,7 @@ export function NotificationCentre({ className }: NotificationCentreProps) {
             {isLoading ? (
               <li className="flex items-center justify-center py-10">
                 <Loader2
-                  className="h-5 w-5 animate-spin text-muted-foreground"
+                  className="h-5 w-5 motion-safe:animate-spin text-muted-foreground"
                   aria-label="Loading notifications"
                 />
               </li>
@@ -329,7 +329,7 @@ export function NotificationCentre({ className }: NotificationCentreProps) {
               >
                 {isFetchingNextPage ? (
                   <Loader2
-                    className="h-3.5 w-3.5 animate-spin"
+                    className="h-3.5 w-3.5 motion-safe:animate-spin"
                     aria-hidden="true"
                   />
                 ) : (

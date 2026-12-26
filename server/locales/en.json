@@ -2,5 +2,35 @@
   "errors.validation.required": "This field is required",
   "errors.validation.invalid": "Invalid value",
   "errors.server.internal": "Internal server error",
-  "success.saved": "Saved successfully"
+  "success.saved": "Saved successfully",
+
+  "email.welcome.subject": "Welcome to ArenaX!",
+  "email.welcome.heading": "Welcome to ArenaX, {{username}}!",
+  "email.welcome.body": "Your account has been successfully created and verified.",
+  "email.welcome.cta": "Get Started",
+
+  "email.match_invite.subject": "You've been invited to a {{gameName}} match",
+  "email.match_invite.heading": "Match Invitation",
+  "email.match_invite.body": "{{inviterName}} has invited you to join a {{gameName}} match.",
+  "email.match_invite.cta": "Accept Invitation",
+
+  "email.tournament_result.subject": "{{tournamentName}} Tournament Results",
+  "email.tournament_result.heading": "Tournament Results",
+  "email.tournament_result.body": "The {{tournamentName}} tournament has concluded. Your placement: {{placement}}.",
+  "email.tournament_result.cta": "View Full Results",
+
+  "email.withdrawal.subject": "Your Withdrawal Has Been Confirmed",
+  "email.withdrawal.heading": "Withdrawal Confirmation",
+  "email.withdrawal.body": "A withdrawal of {{amount}} {{currency}} has been processed to your account.",
+  "email.withdrawal.cta": "View Transaction",
+
+  "email.2fa.subject": "Your ArenaX Verification Code",
+  "email.2fa.heading": "Two-Factor Authentication",
+  "email.2fa.body": "Your verification code is: {{code}}. It expires in 10 minutes.",
+  "email.2fa.note": "If you didn't request this, you can safely ignore this email.",
+
+  "email.data_export.subject": "Your ArenaX Data Is Ready",
+  "email.data_export.heading": "Data Export",
+  "email.data_export.body": "Your data is ready for download. This link will expire in 24 hours.",
+  "email.data_export.cta": "Download Your Data"
 }

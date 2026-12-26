@@ -17,7 +17,7 @@ export function Skeleton({ className }: SkeletonProps) {
   return (
     <div
       className={cn(
-        "animate-pulse rounded-md bg-muted",
+        "motion-safe:animate-pulse rounded-md bg-muted",
         className
       )}
       aria-busy="true"

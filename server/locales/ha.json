@@ -1,0 +1,36 @@
+{
+  "errors.validation.required": "Ana buƙatar wannan filin",
+  "errors.validation.invalid": "Darajar da ba daidai ba",
+  "errors.server.internal": "Kuskuren uwar garken ciki",
+  "success.saved": "An adana shi cikin nasara",
+
+  "email.welcome.subject": "Barka da zuwa ArenaX!",
+  "email.welcome.heading": "Barka da zuwa ArenaX, {{username}}!",
+  "email.welcome.body": "An ƙirƙira asusunka kuma an tabbatar da shi.",
+  "email.welcome.cta": "Fara Wasa",
+
+  "email.match_invite.subject": "An gayyace ka wasan {{gameName}}",
+  "email.match_invite.heading": "Gayyata zuwa Wasa",
+  "email.match_invite.body": "{{inviterName}} ya gayyace ka don shiga wasan {{gameName}}.",
+  "email.match_invite.cta": "Karbi Gayyata",
+
+  "email.tournament_result.subject": "Sakamakon Gasar {{tournamentName}}",
+  "email.tournament_result.heading": "Sakamakon Gasa",
+  "email.tournament_result.body": "Karshen gasar {{tournamentName}}. Matsayinka: {{placement}}.",
+  "email.tournament_result.cta": "Duba Cikakken Sakamakon",
+
+  "email.withdrawal.subject": "An Tabbatar da Fitar Kudinka",
+  "email.withdrawal.heading": "Tabbatarwa Fitar Kudi",
+  "email.withdrawal.body": "An sarrafa kudi {{amount}} {{currency}} zuwa asusunka.",
+  "email.withdrawal.cta": "Duba Ma'amala",
+
+  "email.2fa.subject": "Lambar Tantancewa ta ArenaX",
+  "email.2fa.heading": "Tantancewa na Matakai Biyu",
+  "email.2fa.body": "Lambar tantancewarka ita ce: {{code}}. Za ta ƙare a cikin minti 10.",
+  "email.2fa.note": "Idan ba ka roƙi wannan ba, ka yi watsi da wannan imel.",
+
+  "email.data_export.subject": "Bayananku na ArenaX suna shirye",
+  "email.data_export.heading": "Fitarwar Bayanai",
+  "email.data_export.body": "Bayananka sun shiryu don zazzagewa. Wannan haɗin zai ƙare bayan sa'o'i 24.",
+  "email.data_export.cta": "Zazzage Bayanan"
+}

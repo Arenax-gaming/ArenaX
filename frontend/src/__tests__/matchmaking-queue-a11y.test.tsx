@@ -55,7 +55,7 @@ describe('MatchmakingQueue — accessibility', () => {
     const { container } = renderQueue();
     const emoji = screen.getByText('🎮');
     expect(emoji.closest('[aria-hidden="true"]')).not.toBeNull();
-    const spinner = container.querySelector('.animate-spin');
+    const spinner = container.querySelector('[class~="motion-safe:animate-spin"]');
     expect(spinner?.closest('[aria-hidden="true"]')).not.toBeNull();
   });
 

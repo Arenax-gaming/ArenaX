@@ -12,4 +12,6 @@ export { ProfileSettings } from "./ProfileSettings";
 export { AvatarUpload } from "./AvatarUpload";
 export { AvatarCropModal } from "./AvatarCropModal";
 export { NotificationPreferencesMatrix } from "./NotificationPreferencesMatrix";
-export { TwoFactorSetup } from "./TwoFactorSetup";export { LinkedAccounts } from "./LinkedAccounts";
+export { TwoFactorSetup } from "./TwoFactorSetup";
+export { LinkedAccounts } from "./LinkedAccounts";
+export { SettingsUnsavedChangesGuard } from "./SettingsUnsavedChangesGuard";

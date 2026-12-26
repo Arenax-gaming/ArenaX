@@ -212,7 +212,7 @@ export const LeaderboardTable: React.FC<LeaderboardTableProps> = ({
   if (isLoading) {
     return (
       <div className="flex justify-center items-center py-8" aria-busy="true" aria-label="Loading leaderboard">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+        <div className="motion-safe:animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
       </div>
     );
   }
@@ -285,7 +285,7 @@ export const LeaderboardTable: React.FC<LeaderboardTableProps> = ({
       {/* Load-more spinner */}
       {isLoadingMore && (
         <div className="flex justify-center py-3 border-t" aria-busy="true" aria-label="Loading more entries">
-          <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          <div className="h-5 w-5 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
         </div>
       )}
     </div>

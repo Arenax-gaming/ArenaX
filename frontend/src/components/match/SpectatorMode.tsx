@@ -47,6 +47,7 @@ import Link from "next/link";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { SpectatorChatOverlay } from "./SpectatorChatOverlay";
+import { SpectatorScoreOverlay } from "./SpectatorScoreOverlay";
 import { NetworkQualityIndicator } from "./NetworkQualityIndicator";
 import { useSpectatorWebSocket } from "@/hooks/useSpectatorWebSocket";
 import { useCollaborationWebSocket } from "@/hooks/useCollaborationWebSocket";
@@ -263,6 +264,7 @@ export function SpectatorMode({
   const {
     isConnected,
     lastUpdate,
+    currentScore,
     chatMessages,
     spectatorCount,
     sendChatMessage,
@@ -330,6 +332,13 @@ export function SpectatorMode({
       ]);
     }
   }, [lastUpdate]);
+
+  // Apply currentScore events immediately (not through the playback buffer)
+  useEffect(() => {
+    if (!currentScore) return;
+    setLiveScore1(currentScore.scorePlayer1);
+    setLiveScore2(currentScore.scorePlayer2);
+  }, [currentScore]);
 
   // Auto-scroll the feed when new events arrive
   useEffect(() => {
@@ -659,7 +668,7 @@ export function SpectatorMode({
                 Live Event Feed
                 {isLive && isConnected && (
                   <span className="ml-auto flex h-2 w-2 rounded-full bg-emerald-400">
-                    <span className="h-2 w-2 animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="h-2 w-2 motion-safe:animate-ping rounded-full bg-emerald-400 opacity-75" />
                   </span>
                 )}
               </CardTitle>
@@ -684,6 +693,17 @@ export function SpectatorMode({
           </Card>
         </div>
       </div>
+
+      {/* ── Floating live score overlay ── */}
+      {isLive && (
+        <SpectatorScoreOverlay
+          matchId={match.id}
+          player1Name={match.player1.username}
+          player2Name={match.player2.username}
+          score1={liveScore1}
+          score2={liveScore2}
+        />
+      )}
 
       {/* ── Floating chat overlay ── */}
       <SpectatorChatOverlay

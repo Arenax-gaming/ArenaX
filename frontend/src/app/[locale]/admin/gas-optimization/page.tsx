@@ -59,7 +59,7 @@ export default function GasOptimizationDashboard() {
           </p>
         </div>
         <div className="bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300 px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 border border-green-200">
-          <span className="h-2 w-2 rounded-full bg-green-500 animate-ping"></span>
+          <span className="h-2 w-2 rounded-full bg-green-500 motion-safe:animate-ping"></span>
           Average Gas Cost: -34% Optimized
         </div>
       </header>

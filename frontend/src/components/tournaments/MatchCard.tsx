@@ -35,7 +35,7 @@ export function MatchCard({ match, currentUserId, showLink = true }: MatchCardPr
       {/* Header */}
       <div className="flex items-center justify-between border-b px-4 py-3">
         <div className="flex items-center gap-2">
-          {isLive && <RadioTower className="h-4 w-4 animate-pulse text-success" />}
+          {isLive && <RadioTower className="h-4 w-4 motion-safe:animate-pulse text-success" />}
           {isDisputed && <AlertTriangle className="h-4 w-4 text-destructive" />}
           {isCompleted && <CheckCircle className="h-4 w-4 text-purple-500" />}
           {!isLive && !isDisputed && !isCompleted && <Swords className="h-4 w-4 text-muted-foreground" />}

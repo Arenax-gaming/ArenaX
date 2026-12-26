@@ -96,6 +96,12 @@ impl OracleManager {
         now.saturating_sub(timestamp) <= max_age_secs
     }
 
+    /// Return `true` when the last oracle update is more than
+    /// `max_age_ledgers` ledgers old (#1662). `0` disables the check.
+    pub fn is_price_stale(current_ledger: u32, last_update: u32, max_age_ledgers: u32) -> bool {
+        max_age_ledgers > 0 && current_ledger.saturating_sub(last_update) > max_age_ledgers
+    }
+
     // -------------------------------------------------------------------------
     // Price resolution (primary → fallback)
     // -------------------------------------------------------------------------

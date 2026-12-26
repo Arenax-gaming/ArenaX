@@ -210,7 +210,7 @@ export function SkillQuickAccessBar({
             key={fb.id}
             data-testid="floating-combat-text"
             className={cn(
-              "absolute font-black text-sm px-2 py-0.5 rounded shadow-lg animate-bounce transition-all transform duration-500",
+              "absolute font-black text-sm px-2 py-0.5 rounded shadow-lg motion-safe:animate-bounce transition-all transform duration-500",
               fb.type === "damage" && "bg-red-600 text-white border border-red-400 scale-110",
               fb.type === "shield" && "bg-cyan-600 text-white border border-cyan-400",
               fb.type === "boost" && "bg-amber-500 text-black border border-amber-300 font-bold"
@@ -265,7 +265,7 @@ export function SkillQuickAccessBar({
                   {isActive && (
                     <span
                       data-testid="ability-activation-sparkle"
-                      className="absolute inset-0 bg-gradient-to-r from-amber-400/40 via-yellow-300/40 to-amber-500/40 animate-ping rounded-xl pointer-events-none"
+                      className="absolute inset-0 bg-gradient-to-r from-amber-400/40 via-yellow-300/40 to-amber-500/40 motion-safe:animate-ping rounded-xl pointer-events-none"
                     />
                   )}
 

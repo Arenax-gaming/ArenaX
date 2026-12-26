@@ -80,7 +80,7 @@ export function TournamentList({
 
   const renderTournamentCell = useCallback(
     ({ item, style }: VirtualGridRenderProps<Tournament>) => (
-      <div style={style} role="listitem" className="animate-fade-in">
+      <div style={style} role="listitem" className="motion-safe:animate-fade-in">
         <TournamentCardWithQuickJoin
           tournament={item}
           isJoined={joinedIds.has(item.id)}
@@ -122,7 +122,7 @@ export function TournamentList({
       <div className="space-y-6">
         <div className={GRID_CLASS} role="list" aria-label="Tournaments">
           {tournaments.map((tournament) => (
-            <div key={tournament.id} role="listitem" className="animate-fade-in">
+            <div key={tournament.id} role="listitem" className="motion-safe:animate-fade-in">
               <TournamentCardWithQuickJoin
                 tournament={tournament}
                 isJoined={joinedIds.has(tournament.id)}

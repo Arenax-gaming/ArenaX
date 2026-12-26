@@ -26,7 +26,7 @@ export function ExchangeRateDisplay({
     return (
       <div className="space-y-2" aria-hidden="true">
         {targets.map((code) => (
-          <div key={code} className="h-5 animate-pulse rounded bg-muted" />
+          <div key={code} className="h-5 motion-safe:animate-pulse rounded bg-muted" />
         ))}
       </div>
     );

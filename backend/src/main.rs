@@ -604,6 +604,7 @@ async fn main() -> io::Result<()> {
                     .service(
                         web::scope("/social")
                             .route("/feed", web::get().to(crate::http::social_handler::get_feed))
+                            .route("/feed", web::post().to(crate::http::social_handler::create_post))
                             .route(
                                 "/feed/offset",
                                 web::get().to(crate::http::social_handler::get_feed_offset),

@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { MatchWithPlayers, MatchDetail, MatchFilters, ReportScoreRequest } from '@/types/match'
 import type { MatchHubDetails } from '@/types/match'
+import { useReducedMotion } from '@/hooks/useReducedMotion'
 
 // Fetch a single match
 export const useMatch = (matchId: string) => {
@@ -134,11 +135,19 @@ export const useVoiceChatPermission = (): UseVoiceChatPermissionResult => {
 
 /** Smoothly animates a number toward `target` (count up/down). */
 export const useAnimatedNumber = (target: number, durationMs = 600): number => {
+  const prefersReducedMotion = useReducedMotion()
   const [value, setValue] = useState(target)
   const fromRef = useRef(target)
   const valueRef = useRef(target)
 
   useEffect(() => {
+    if (prefersReducedMotion) {
+      fromRef.current = target
+      valueRef.current = target
+      setValue(target)
+      return undefined
+    }
+
     fromRef.current = valueRef.current
     if (fromRef.current === target) return undefined
     const start = performance.now()
@@ -153,7 +162,7 @@ export const useAnimatedNumber = (target: number, durationMs = 600): number => {
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [target, durationMs])
+  }, [target, durationMs, prefersReducedMotion])
 
   return value
 }

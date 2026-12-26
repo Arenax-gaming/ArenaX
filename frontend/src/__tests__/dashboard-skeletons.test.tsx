@@ -16,7 +16,7 @@ import { FriendsList } from "@/components/dashboard/FriendsList";
 import { RecentGames } from "@/components/dashboard/RecentGames";
 
 function countSkeletons(container: HTMLElement): number {
-  return container.querySelectorAll(".animate-pulse").length;
+  return container.querySelectorAll('[class~="motion-safe:animate-pulse"]').length;
 }
 
 describe("StatsOverview — loading", () => {

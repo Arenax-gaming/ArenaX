@@ -20,7 +20,7 @@ export default function DashboardProfilePage() {
   const winRate = mockMatchHistory.length > 0 ? Math.round((wins / mockMatchHistory.length) * 100) : 0;
 
   return (
-    <div className="space-y-8 animate-in fade-in duration-300">
+    <div className="space-y-8 motion-safe:animate-in fade-in duration-300">
       {/* Header */}
       <div className="flex flex-col md:flex-row gap-6 items-start md:items-center bg-card border rounded-xl p-8 shadow-sm">
         <div className="relative group shrink-0">

@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "framer-motion";
 import type { AchievementRarity } from "@/data/achievements";
+import { useReducedMotion } from "@/hooks/useReducedMotion";
 import { RARITY_CONFETTI } from "./RarityIndicator";
 
 export interface ConfettiOrigin {
@@ -21,10 +22,11 @@ interface ConfettiBurstProps {
 
 /**
  * Rarity-scaled confetti burst. Particles shoot up/out from `origin` and then
- * fall toward the bottom of the viewport. Callers are responsible for not
- * rendering this when the user prefers reduced motion.
+ * fall toward the bottom of the viewport. The component suppresses itself
+ * when the user prefers reduced motion.
  */
 export function ConfettiBurst({ rarity, origin, duration = 2.2 }: ConfettiBurstProps) {
+  const prefersReducedMotion = useReducedMotion();
   const config = RARITY_CONFETTI[rarity];
 
   const particles = useMemo(
@@ -48,6 +50,7 @@ export function ConfettiBurst({ rarity, origin, duration = 2.2 }: ConfettiBurstP
   );
 
   if (typeof document === "undefined") return null;
+  if (prefersReducedMotion) return null;
 
   const fallDistance =
     (typeof window !== "undefined" ? window.innerHeight : 800) - origin.y + 40;

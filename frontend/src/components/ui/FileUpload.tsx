@@ -198,7 +198,7 @@ export function FileUpload({
           <input {...inputProps} aria-label={label} />
           {displayedUploading ? (
             <div className="text-center">
-              <Loader2 className="mx-auto h-8 w-8 animate-spin text-primary" />
+              <Loader2 className="mx-auto h-8 w-8 motion-safe:animate-spin text-primary" />
               <p className="mt-2 text-sm font-medium">Uploading...</p>
               <div className="w-full bg-muted rounded-full h-2.5 mt-2">
                 <div

@@ -4,7 +4,14 @@
  */
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import type { Proposal, VoteChoice, CreateProposalDto } from "@/types/governance";
+import type {
+  Proposal,
+  ProposalTab,
+  VoteChoice,
+  CreateProposalDto,
+} from "@/types/governance";
+import { statusToTab } from "@/types/governance";
+import { usePaginatedQuery } from "@/hooks/usePaginatedQuery";
 
 // ---------------------------------------------------------------------------
 // Auth helper
@@ -52,12 +59,41 @@ export const GOVERNANCE_KEYS = {
 // Queries
 // ---------------------------------------------------------------------------
 
-/** Fetch all proposals from GET /governance */
-export function useProposals() {
-  return useQuery<Proposal[]>({
-    queryKey: GOVERNANCE_KEYS.proposals(),
-    queryFn: () => api.getProposals() as Promise<Proposal[]>,
-    staleTime: 30_000,
+/** Fetch proposals for one status tab from GET /governance. */
+export function useProposals(status: ProposalTab) {
+  return usePaginatedQuery<Proposal>({
+    queryKey: [...GOVERNANCE_KEYS.proposals(), status],
+    queryFn: async (page, pageSize) => {
+      const result = await api.getProposals({
+        status,
+        page,
+        limit: pageSize,
+      });
+      if (Array.isArray(result)) {
+        const filtered = result.filter(
+          (proposal) => statusToTab(proposal.status) === status
+        );
+        const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+        const start = (page - 1) * pageSize;
+        return {
+          data: filtered.slice(start, start + pageSize),
+          total: filtered.length,
+          page,
+          pageSize,
+          totalPages,
+        };
+      }
+      return {
+        data: result.data,
+        total: result.total,
+        page: result.page,
+        pageSize: result.pageSize ?? result.limit ?? pageSize,
+        totalPages: result.totalPages,
+      };
+    },
+    pageSize: 9,
+    appendPages: true,
+    queryOptions: { staleTime: 30_000 },
   });
 }
 

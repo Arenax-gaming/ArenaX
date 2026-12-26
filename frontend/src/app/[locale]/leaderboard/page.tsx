@@ -184,7 +184,7 @@ function SkeletonRows({ count }: { count: number }) {
   return (
     <>
       {Array.from({ length: count }).map((_, i) => (
-        <tr key={i} className="border-b animate-pulse">
+        <tr key={i} className="border-b motion-safe:animate-pulse">
           {Array.from({ length: 6 }).map((__, j) => (
             <td key={j} className="py-3 px-4">
               <div className="h-4 bg-muted rounded w-full" />
@@ -388,7 +388,7 @@ function LeaderboardContent() {
           <CardTitle className="text-base flex items-center gap-2">
             Rankings
             {isFetching && !isLoading && (
-              <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-label="Loading season data…" />
+              <Loader2 className="h-4 w-4 motion-safe:animate-spin text-muted-foreground" aria-label="Loading season data…" />
             )}
             {!isLoading && totalCount > 0 && (
               <span className="text-sm font-normal text-muted-foreground">
@@ -598,7 +598,7 @@ export default function LeaderboardPage() {
     <Suspense
       fallback={
         <div className="flex items-center justify-center min-h-[200px]">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          <Loader2 className="h-6 w-6 motion-safe:animate-spin text-muted-foreground" />
         </div>
       }
     >

@@ -16,6 +16,7 @@
  *
  * Inbound message types (from server):
  *   { type: "spectator_update",  ...SpectatorUpdate }
+ *   { type: "currentScore",      id, scorePlayer1, scorePlayer2, timestamp? }
  *   { type: "chat_message",      ...SpectatorChatMessage }
  *   { type: "ping" }
  *
@@ -27,6 +28,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   SpectatorChatMessage,
   SpectatorConnectionStatus,
+  SpectatorScore,
   SpectatorUpdate,
 } from "@/types/match";
 import type { BracketMatch } from "@/types/bracket";
@@ -38,6 +40,7 @@ const MAX_CHAT_MESSAGES = 200;
 /** Buffered updates are played back one per tick so late joiners trail live. */
 const PLAYBACK_TICK_MS = 250;
 const MAX_BUFFERED_UPDATES = 500;
+const MAX_SEEN_SCORE_IDS = 1_000;
 
 // ─── Hook options & return shape ─────────────────────────────────────────────
 
@@ -68,6 +71,8 @@ export interface UseSpectatorWebSocketReturn {
   reconnect: () => void;
   /** Human-readable error string when connection fails permanently */
   connectionError: string | null;
+  /** Latest live score from a `currentScore` event (applied immediately, not buffered) */
+  currentScore: SpectatorScore | null;
   /** Number of received updates not yet played back */
   bufferedCount: number;
   /** True when the displayed update is the newest one received */
@@ -92,6 +97,9 @@ export function useSpectatorWebSocket({
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const bufferRef = useRef<SpectatorUpdate[]>([]);
   const [bufferedCount, setBufferedCount] = useState(0);
+  const [currentScore, setCurrentScore] = useState<SpectatorScore | null>(null);
+  // IDs of score events already applied; bounded so a long match cannot grow it forever.
+  const seenScoreIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -204,6 +212,31 @@ export function useSpectatorWebSocket({
           }
           setBufferedCount(buffer.length);
           setSpectatorCount(update.spectatorCount);
+          return;
+        }
+
+        if (data.type === "currentScore") {
+          const scorePlayer1 = Number(data.scorePlayer1);
+          const scorePlayer2 = Number(data.scorePlayer2);
+          if (!Number.isFinite(scorePlayer1) || !Number.isFinite(scorePlayer2)) {
+            return;
+          }
+          const id =
+            typeof data.id === "string" && data.id.length > 0
+              ? data.id
+              : `${scorePlayer1}-${scorePlayer2}-${String(data.timestamp ?? "")}`;
+          if (seenScoreIdsRef.current.has(id)) return;
+          seenScoreIdsRef.current.add(id);
+          if (seenScoreIdsRef.current.size > MAX_SEEN_SCORE_IDS) {
+            const oldest = seenScoreIdsRef.current.values().next().value;
+            if (oldest !== undefined) seenScoreIdsRef.current.delete(oldest);
+          }
+          setCurrentScore({
+            id,
+            scorePlayer1,
+            scorePlayer2,
+            timestamp: (data.timestamp as number) ?? Date.now(),
+          });
           return;
         }
 
@@ -381,6 +414,7 @@ export function useSpectatorWebSocket({
     sendChatMessage,
     reconnect,
     connectionError,
+    currentScore,
     bufferedCount,
     isAtLive: bufferedCount === 0,
     syncToLive,

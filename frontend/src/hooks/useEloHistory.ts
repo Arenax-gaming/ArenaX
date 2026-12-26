@@ -22,8 +22,8 @@ export function resolveDateRange(range: EloDateRange, now: Date = new Date()): {
       return { from: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString(), to };
     case "season": {
       // Seasons aren't date-anchored elsewhere in this frontend yet — treat
-      // "This Season" as the last 90 days until a real season boundary
-      // exists to query against.
+      // the "season" range option ("Last 3 months" in the UI) as the last
+      // 90 days until a real season boundary exists to query against.
       return { from: new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString(), to };
     }
     case "all":

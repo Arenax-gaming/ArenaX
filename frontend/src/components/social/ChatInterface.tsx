@@ -590,9 +590,9 @@ export function ChatInterface({
                 <div className="flex justify-start">
                   <div className="bg-muted rounded-2xl px-4 py-3">
                     <div className="flex gap-1">
-                      <span className="h-2 w-2 bg-muted-foreground rounded-full animate-bounce" />
-                      <span className="h-2 w-2 bg-muted-foreground rounded-full animate-bounce [animation-delay:0.2s]" />
-                      <span className="h-2 w-2 bg-muted-foreground rounded-full animate-bounce [animation-delay:0.4s]" />
+                      <span className="h-2 w-2 bg-muted-foreground rounded-full motion-safe:animate-bounce" />
+                      <span className="h-2 w-2 bg-muted-foreground rounded-full motion-safe:animate-bounce [animation-delay:0.2s]" />
+                      <span className="h-2 w-2 bg-muted-foreground rounded-full motion-safe:animate-bounce [animation-delay:0.4s]" />
                     </div>
                   </div>
                 </div>

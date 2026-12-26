@@ -724,7 +724,7 @@ export function MatchHistory({
             loadingIndicator={
               isLoadingMore ? (
                 <div className="flex justify-center py-3 border-t" aria-busy="true">
-                  <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                  <div className="h-5 w-5 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
                 </div>
               ) : null
             }
@@ -748,7 +748,7 @@ export function MatchHistory({
                 aria-busy="true"
                 aria-label="Loading more matches"
               >
-                <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                <div className="h-5 w-5 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
               </div>
             )}
 

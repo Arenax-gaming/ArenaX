@@ -8,6 +8,7 @@ use crate::api_error::ApiError;
 use crate::auth::jwt_service::JwtService;
 use crate::service::social_service::{FeedCursor, DEFAULT_FEED_LIMIT};
 use crate::service::SocialService;
+use redis::aio::ConnectionManager;
 
 #[derive(Deserialize)]
 pub struct AddFriendRequest {
@@ -30,6 +31,13 @@ pub struct CreatePartyRequest {
 #[derive(Deserialize)]
 pub struct AcceptFriendRequestBody {
     pub request_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct CreatePostRequest {
+    pub title: String,
+    pub content: String,
+    pub category: String,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +68,52 @@ async fn optional_viewer(req: &HttpRequest, jwt_service: &JwtService) -> Option<
 
     let claims = jwt_service.validate_token(token).await.ok()?;
     Uuid::parse_str(&claims.sub).ok()
+}
+
+/// POST /api/social/feed — create a community post
+///
+/// Requires a valid Bearer token (authenticated users only).  Identical
+/// content submitted by the same user within 10 minutes is rejected with
+/// 422 DUPLICATE_POST.
+pub async fn create_post(
+    req: HttpRequest,
+    pool: web::Data<PgPool>,
+    redis_conn: web::Data<redis::aio::ConnectionManager>,
+    jwt_service: web::Data<Arc<JwtService>>,
+    body: web::Json<CreatePostRequest>,
+) -> Result<HttpResponse, ApiError> {
+    // Authentication is required for posting.
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(ApiError::Unauthorized)?;
+
+    let claims = jwt_service
+        .validate_token(token)
+        .await
+        .map_err(|_| ApiError::Unauthorized)?;
+
+    let author_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| ApiError::Unauthorized)?;
+
+    let service = SocialService::new(pool.get_ref().clone())
+        .with_redis(redis_conn.get_ref().clone());
+
+    let post = service
+        .create_post(
+            author_id,
+            body.title.clone(),
+            body.content.clone(),
+            body.category.clone(),
+        )
+        .await?;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "success": true,
+        "data": post
+    })))
 }
 
 /// GET /api/social/feed — community feed, cursor paginated (#1528)

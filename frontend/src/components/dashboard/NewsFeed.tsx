@@ -41,18 +41,18 @@ function NewsFeedSkeleton() {
   return (
     <Card>
       <CardHeader className="pb-3">
-        <div className="h-4 w-32 bg-muted rounded animate-pulse" />
+        <div className="h-4 w-32 bg-muted rounded motion-safe:animate-pulse" />
       </CardHeader>
       <CardContent className="space-y-4">
         {Array.from({ length: 3 }).map((_, i) => (
           <div key={i} className="space-y-1.5">
             <div className="flex items-center gap-2">
-              <div className="h-4 w-16 bg-muted rounded-full animate-pulse" />
-              <div className="h-3 w-20 bg-muted rounded animate-pulse" />
+              <div className="h-4 w-16 bg-muted rounded-full motion-safe:animate-pulse" />
+              <div className="h-3 w-20 bg-muted rounded motion-safe:animate-pulse" />
             </div>
-            <div className="h-4 w-3/4 bg-muted rounded animate-pulse" />
-            <div className="h-3 w-full bg-muted rounded animate-pulse" />
-            <div className="h-3 w-5/6 bg-muted rounded animate-pulse" />
+            <div className="h-4 w-3/4 bg-muted rounded motion-safe:animate-pulse" />
+            <div className="h-3 w-full bg-muted rounded motion-safe:animate-pulse" />
+            <div className="h-3 w-5/6 bg-muted rounded motion-safe:animate-pulse" />
           </div>
         ))}
       </CardContent>

@@ -42,7 +42,7 @@ import { trackChunkLoadFailure } from "@/lib/routeAnalytics";
 
 export function PageLoadingSkeleton() {
   return (
-    <div className="w-full space-y-4 p-6 animate-pulse" role="status" aria-label="Loading content">
+    <div className="w-full space-y-4 p-6 motion-safe:animate-pulse" role="status" aria-label="Loading content">
       <div className="h-8 w-1/3 bg-muted rounded-lg" />
       <div className="h-4 w-2/3 bg-muted rounded" />
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-6">

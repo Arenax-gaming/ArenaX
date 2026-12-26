@@ -123,7 +123,7 @@ export function QuickJoinModal({
     >
       <div
         ref={modalRef}
-        className="bg-card border rounded-xl shadow-2xl max-w-sm w-full animate-in fade-in zoom-in-95 flex flex-col max-h-[calc(100vh-2rem)] overflow-hidden"
+        className="bg-card border rounded-xl shadow-2xl max-w-sm w-full motion-safe:animate-in fade-in zoom-in-95 flex flex-col max-h-[calc(100vh-2rem)] overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-center justify-between p-5 border-b">
@@ -132,7 +132,7 @@ export function QuickJoinModal({
               <CheckCircle className="h-5 w-5 text-success dark:text-success/80" />
             )}
             {joinStatus === "confirming" && (
-              <Clock className="h-5 w-5 text-primary dark:text-primary/80 animate-spin" />
+              <Clock className="h-5 w-5 text-primary dark:text-primary/80 motion-safe:animate-spin" />
             )}
             {joinStatus === "idle" && (
               <Users className="h-5 w-5 text-primary dark:text-primary/80" />
@@ -213,7 +213,7 @@ export function QuickJoinModal({
           {joinStatus === "confirming" && (
             <div className="space-y-3 py-2 text-center" role="status" aria-live="polite">
               <div className="flex justify-center">
-                <RefreshCw className="h-8 w-8 text-primary animate-spin" />
+                <RefreshCw className="h-8 w-8 text-primary motion-safe:animate-spin" />
               </div>
               <p className="text-sm font-medium text-foreground">
                 Reserving seat with authoritative server…

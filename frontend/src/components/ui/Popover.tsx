@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 
 type Placement = 'top' | 'bottom' | 'left' | 'right';
 
@@ -101,6 +102,7 @@ export interface PopoverContentProps {
 
 export function PopoverContent({ children, className }: PopoverContentProps) {
   const { open, setOpen, placement } = usePopoverContext();
+  const prefersReducedMotion = useReducedMotion();
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -128,9 +130,9 @@ export function PopoverContent({ children, className }: PopoverContentProps) {
           ref={ref}
           role="dialog"
           aria-modal="false"
-          initial={{ opacity: 0, scale: 0.95 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0, scale: 0.95 }}
+          initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
+          animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+          exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
           transition={{ duration: 0.15 }}
           className={cn(
             'absolute z-50 min-w-[12rem] rounded-lg border border-gray-700 bg-gray-800 p-3 shadow-xl',

@@ -20,13 +20,13 @@ function ScoreSkeleton() {
     <Card>
       <CardContent className="p-8">
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-6">
-          <div className="h-24 w-24 rounded-full bg-muted animate-pulse shrink-0" />
+          <div className="h-24 w-24 rounded-full bg-muted motion-safe:animate-pulse shrink-0" />
           <div className="flex-1 space-y-3">
-            <div className="h-6 w-40 bg-muted rounded animate-pulse" />
-            <div className="h-4 w-64 bg-muted rounded animate-pulse" />
+            <div className="h-6 w-40 bg-muted rounded motion-safe:animate-pulse" />
+            <div className="h-4 w-64 bg-muted rounded motion-safe:animate-pulse" />
             <div className="flex gap-4">
-              <div className="h-16 w-28 bg-muted rounded-lg animate-pulse" />
-              <div className="h-16 w-28 bg-muted rounded-lg animate-pulse" />
+              <div className="h-16 w-28 bg-muted rounded-lg motion-safe:animate-pulse" />
+              <div className="h-16 w-28 bg-muted rounded-lg motion-safe:animate-pulse" />
             </div>
           </div>
         </div>
@@ -39,17 +39,17 @@ function HistorySkeleton() {
   return (
     <Card>
       <CardHeader>
-        <div className="h-5 w-40 bg-muted rounded animate-pulse" />
+        <div className="h-5 w-40 bg-muted rounded motion-safe:animate-pulse" />
       </CardHeader>
       <CardContent className="space-y-3">
         {Array.from({ length: 6 }).map((_, i) => (
           <div key={i} className="flex items-center gap-4 py-2">
-            <div className="h-8 w-8 rounded-full bg-muted animate-pulse shrink-0" />
+            <div className="h-8 w-8 rounded-full bg-muted motion-safe:animate-pulse shrink-0" />
             <div className="flex-1 space-y-1.5">
-              <div className="h-3 w-48 bg-muted rounded animate-pulse" />
-              <div className="h-3 w-24 bg-muted rounded animate-pulse" />
+              <div className="h-3 w-48 bg-muted rounded motion-safe:animate-pulse" />
+              <div className="h-3 w-24 bg-muted rounded motion-safe:animate-pulse" />
             </div>
-            <div className="h-5 w-16 bg-muted rounded animate-pulse" />
+            <div className="h-5 w-16 bg-muted rounded motion-safe:animate-pulse" />
           </div>
         ))}
       </CardContent>
@@ -182,7 +182,7 @@ export default function ReputationPage() {
 
   return (
     <ProtectedPage>
-      <div className="max-w-3xl mx-auto py-6 space-y-6 animate-in fade-in duration-300">
+      <div className="max-w-3xl mx-auto py-6 space-y-6 motion-safe:animate-in fade-in duration-300">
 
         {/* Page title */}
         <div>
@@ -304,12 +304,12 @@ export default function ReputationPage() {
               <div className="space-y-3">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <div key={i} className="flex items-center gap-4 py-2.5">
-                    <div className="h-8 w-8 rounded-full bg-muted animate-pulse shrink-0" />
+                    <div className="h-8 w-8 rounded-full bg-muted motion-safe:animate-pulse shrink-0" />
                     <div className="flex-1 space-y-1.5">
-                      <div className="h-3 w-48 bg-muted rounded animate-pulse" />
-                      <div className="h-3 w-24 bg-muted rounded animate-pulse" />
+                      <div className="h-3 w-48 bg-muted rounded motion-safe:animate-pulse" />
+                      <div className="h-3 w-24 bg-muted rounded motion-safe:animate-pulse" />
                     </div>
-                    <div className="h-5 w-16 bg-muted rounded animate-pulse" />
+                    <div className="h-5 w-16 bg-muted rounded motion-safe:animate-pulse" />
                   </div>
                 ))}
               </div>

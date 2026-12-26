@@ -430,7 +430,7 @@ export default function KycDashboard() {
                 </CardContent>
               </Card>
             ) : (
-              <div className="h-full flex flex-col items-center justify-center p-12 bg-muted/20 border-2 border-dashed rounded-3xl text-muted-foreground animate-in fade-in duration-500">
+              <div className="h-full flex flex-col items-center justify-center p-12 bg-muted/20 border-2 border-dashed rounded-3xl text-muted-foreground motion-safe:animate-in fade-in duration-500">
                 <div className="w-20 h-20 rounded-full bg-muted flex items-center justify-center mb-6">
                   <svg
                     className="w-10 h-10"

@@ -173,7 +173,7 @@ export function NotificationBell({ className, onClose }: NotificationBellProps) 
 
       {isOpen && (
         <div
-          className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50 animate-in fade-in-0 zoom-in-95"
+          className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50 motion-safe:animate-in fade-in-0 zoom-in-95"
           role="menu"
         >
           <div className="flex items-center justify-between border-b p-3">
@@ -209,7 +209,7 @@ export function NotificationBell({ className, onClose }: NotificationBellProps) 
                 aria-label="Refresh notifications"
               >
                 {refreshing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
                 ) : (
                   <RefreshCw className="h-4 w-4" />
                 )}

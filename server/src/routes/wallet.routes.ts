@@ -10,7 +10,9 @@ import {
     lockEscrow,
     releaseEscrow,
     rotateWalletEncryption,
-    slashEscrow
+    slashEscrow,
+    getWalletEvents,
+    recalculateBalanceAt,
 } from '../controllers/wallet.controller';
 import { authenticateJWT, requireEmailVerified, restrictTo } from '../middleware/auth.middleware';
 import { paymentRateLimiter, publicRateLimiter } from '../middleware/rate-limit.middleware';

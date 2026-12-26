@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Wallet } from "lucide-react";
 import { StellarTransactionList } from "@/components/stellar/StellarTransactionList";
 import { useHorizonAccountStream } from "@/hooks/useStellarWallet";
+import { useReducedMotion } from "@/hooks/useReducedMotion";
 import { leaderboardWsUrl } from "@/lib/communityLeaderboard";
 import {
   fetchTournamentTransactions,
@@ -26,10 +27,17 @@ const COUNT_UP_MS = 800;
 
 /** Animate a number from its previous value to `target` (ease-out). */
 function useCountUp(target: number): number {
+  const prefersReducedMotion = useReducedMotion();
   const [display, setDisplay] = useState(target);
   const fromRef = useRef(target);
 
   useEffect(() => {
+    if (prefersReducedMotion) {
+      fromRef.current = target;
+      setDisplay(target);
+      return;
+    }
+
     const from = fromRef.current;
     if (from === target || typeof requestAnimationFrame === "undefined") {
       fromRef.current = target;
@@ -54,7 +62,7 @@ function useCountUp(target: number): number {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [target]);
+  }, [target, prefersReducedMotion]);
 
   return display;
 }
@@ -156,7 +164,7 @@ export function StellarPrizePoolCard({
               className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700"
               aria-label="Prize pool stream connected"
             >
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+              <span className="h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-emerald-500" />
               Live
             </span>
           ) : (

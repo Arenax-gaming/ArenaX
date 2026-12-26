@@ -20,20 +20,20 @@ function RecentGamesSkeleton() {
     <Card>
       <CardHeader className="pb-3">
         <div className="flex items-center justify-between">
-          <div className="h-4 w-28 bg-muted rounded animate-pulse" />
-          <div className="h-3 w-12 bg-muted rounded animate-pulse" />
+          <div className="h-4 w-28 bg-muted rounded motion-safe:animate-pulse" />
+          <div className="h-3 w-12 bg-muted rounded motion-safe:animate-pulse" />
         </div>
       </CardHeader>
       <CardContent className="p-0">
         <div className="divide-y">
           {Array.from({ length: 3 }).map((_, i) => (
             <div key={i} className="flex items-center gap-4 px-6 py-3">
-              <div className="h-6 w-8 bg-muted rounded animate-pulse" />
+              <div className="h-6 w-8 bg-muted rounded motion-safe:animate-pulse" />
               <div className="flex-1 space-y-1.5">
-                <div className="h-3 w-32 bg-muted rounded animate-pulse" />
-                <div className="h-3 w-20 bg-muted rounded animate-pulse" />
+                <div className="h-3 w-32 bg-muted rounded motion-safe:animate-pulse" />
+                <div className="h-3 w-20 bg-muted rounded motion-safe:animate-pulse" />
               </div>
-              <div className="h-4 w-12 bg-muted rounded animate-pulse" />
+              <div className="h-4 w-12 bg-muted rounded motion-safe:animate-pulse" />
             </div>
           ))}
         </div>

@@ -603,7 +603,7 @@ fn test_emergency_pause_and_governance_unpause() {
 
     // Pause contract
     let reason = soroban_sdk::Symbol::new(&env, "EXPLOIT");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
 
     assert!(client.is_paused());
 
@@ -645,7 +645,7 @@ fn test_transfer_fails_when_paused() {
     client.mint(&admin, &user1, &1000i128);
 
     let reason = soroban_sdk::Symbol::new(&env, "EMERGENCY");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
 
     client.transfer(&user1, &user2, &100i128);
 }
@@ -661,7 +661,7 @@ fn test_pause_timeout_expiration() {
 
     env.ledger().set_timestamp(100);
     let reason = soroban_sdk::Symbol::new(&env, "BUG");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
 
     assert!(client.is_paused());
 
@@ -1044,6 +1044,135 @@ fn test_execute_proposal_hook() {
     assert!(client.get_proposal(&proposal_id).is_none());
 }
 
+#[test]
+fn test_quorum_governance_and_execution() {
+    use soroban_sdk::xdr::{ContractEventBody, ScSymbol, ScVal, ScVec};
+
+    let (env, admin, user1, user2) = create_test_env();
+    let contract_id = initialize_contract(&env, &admin);
+    let client = AxTokenClient::new(&env, &contract_id);
+    let description = String::from_str(&env, "Quorum test");
+    let calldata = Bytes::new(&env);
+
+    env.mock_all_auths();
+    client.mint(&admin, &admin, &2500);
+    client.mint(&admin, &user1, &1500);
+    client.mint(&admin, &user2, &1000);
+    assert_eq!(client.get_quorum_threshold(), 0);
+    assert_eq!(
+        client.try_propose_quorum_threshold(&101, &10),
+        Err(Ok(TokenError::InvalidQuorumThreshold))
+    );
+    env.set_auths(&[]);
+    assert!(client.try_propose_quorum_threshold(&50, &10).is_err());
+    env.mock_all_auths();
+
+    let enable = client.propose_quorum_threshold(&50, &10);
+    assert!(client.try_set_quorum_via_governance(&enable).is_err());
+    client.vote_on_proposal(&admin, &enable, &true);
+    env.ledger().set_sequence_number(1);
+    env.ledger().set_timestamp(11);
+    assert!(client.try_execute_proposal(&enable, &calldata).is_err());
+    assert_eq!(client.set_quorum_via_governance(&enable), 50);
+    assert!(client.try_set_quorum_via_governance(&enable).is_err());
+
+    // Quadratic weights decide the majority while each side contributes its AX to turnout.
+    client.set_quadratic_voting(&true);
+    let low = client.create_proposal(&user1, &description, &10);
+    let disable = client.propose_quorum_threshold(&0, &10);
+    let fee_split = client.propose_fee_split(&user1, &500, &10);
+    let balance_cap = client.propose_max_balance_cap(&user1, &5000, &10);
+    for (seq, id) in [(2, low), (3, disable), (4, fee_split), (5, balance_cap)] {
+        env.ledger().set_sequence_number(seq);
+        client.vote_on_proposal(&user1, &id, &true);
+    }
+    env.ledger().set_timestamp(22);
+    assert_eq!(client.get_proposal_quorum(&low), (30, 50));
+    assert_eq!(
+        client.try_execute_proposal(&low, &calldata),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert!(env.host().get_events().unwrap().0.iter().any(|event| {
+        let ContractEventBody::V0(body) = &event.event.body;
+        event.failed_call
+            && body.topics.first()
+                == Some(&ScVal::Symbol(ScSymbol(
+                    "quorum_not_reached".try_into().unwrap(),
+                )))
+            && body.data
+                == ScVal::Vec(Some(ScVec(
+                    std::vec![ScVal::U32(30), ScVal::U32(50)]
+                        .try_into()
+                        .unwrap(),
+                )))
+    }));
+    assert_eq!(
+        client.try_unpause_via_governance(&low),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert_eq!(
+        client.try_adjust_cap_via_governance(&low, &6000),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert_eq!(
+        client.try_set_fee_split_via_governance(&fee_split),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert_eq!(
+        client.try_set_balance_cap_via_governance(&balance_cap),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert_eq!(
+        client.try_set_quorum_via_governance(&disable),
+        Err(Ok(TokenError::QuorumNotReached))
+    );
+    assert!(client.try_set_quorum_via_governance(&low).is_err());
+    assert_eq!(client.get_quorum_threshold(), 50);
+    assert!(!client.get_proposal(&low).unwrap().executed);
+
+    let exact = client.create_proposal(&user1, &description, &10);
+    let above = client.create_proposal(&admin, &description, &10);
+    let disable = client.propose_quorum_threshold(&0, &10);
+    env.ledger().set_sequence_number(6);
+    client.vote_on_proposal(&user1, &exact, &true);
+    client.vote_on_proposal(&user2, &exact, &false);
+    env.ledger().set_sequence_number(7);
+    client.vote_on_proposal(&admin, &above, &true);
+    client.vote_on_proposal(&user2, &above, &false);
+    env.ledger().set_sequence_number(8);
+    client.vote_on_proposal(&admin, &disable, &true);
+    client.mint(&admin, &admin, &10_000);
+    env.ledger().set_timestamp(33);
+    assert_eq!(client.get_proposal_quorum(&exact), (50, 50));
+    assert_eq!(client.get_proposal_quorum(&above), (70, 50));
+    client.execute_proposal(&exact, &calldata);
+    client.execute_proposal(&above, &calldata);
+    assert_eq!(client.set_quorum_via_governance(&disable), 0);
+    client.execute_proposal(&low, &calldata);
+    assert!(client.get_proposal(&low).unwrap().executed);
+}
+
+#[test]
+fn test_quorum_percentage_handles_large_supply_and_legacy_proposals() {
+    let (env, admin, user1, _) = create_test_env();
+    let contract_id = initialize_contract(&env, &admin);
+    let client = AxTokenClient::new(&env, &contract_id);
+    env.mock_all_auths();
+    let half = i128::MAX / 2;
+    client.mint(&admin, &admin, &half);
+    client.mint(&admin, &user1, &(half + 1));
+    let id = client.create_proposal(&user1, &String::from_str(&env, "Legacy"), &10);
+    client.vote_on_proposal(&user1, &id, &true);
+    assert_eq!(client.get_proposal_quorum(&id), (50, 0));
+
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .instance()
+            .remove(&DataKey::QuorumParticipation(id));
+    });
+    assert_eq!(client.get_proposal_quorum(&id), (50, 0));
+}
+
 // ============================================================================
 // DATAKEY STORAGE ROUND-TRIP
 // ============================================================================
@@ -1255,7 +1384,7 @@ fn test_pause_unpause_via_pauser_role() {
 
     // The pauser freezes transfers.
     let reason = soroban_sdk::Symbol::new(&env, "EXPLOIT");
-    client.pause(&reason);
+    client.pause(&pauser, &reason);
     assert!(client.is_paused());
 
     let info = client.get_pause_info().unwrap();
@@ -1263,7 +1392,7 @@ fn test_pause_unpause_via_pauser_role() {
     assert_eq!(info.paused_by, pauser);
 
     // Unpausing requires the same authorized role — the pauser can lift it.
-    client.unpause();
+    client.unpause(&pauser);
     assert!(!client.is_paused());
 
     // A transfer now succeeds.
@@ -1285,7 +1414,7 @@ fn test_pause_reverts_transfer_then_unpause_succeeds() {
     env.ledger().set_sequence_number(1);
 
     let reason = soroban_sdk::Symbol::new(&env, "EMERGENCY");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
     assert!(client.is_paused());
 
     // A transfer while paused reverts (the pause check runs before any
@@ -1296,7 +1425,7 @@ fn test_pause_reverts_transfer_then_unpause_succeeds() {
     assert!(panicked.is_err(), "transfer must revert while paused");
 
     // Unpause, then the same transfer succeeds.
-    client.unpause();
+    client.unpause(&admin);
     assert!(!client.is_paused());
     client.transfer(&user1, &user2, &100i128);
     assert_eq!(client.balance(&user1), 900);
@@ -1304,15 +1433,16 @@ fn test_pause_reverts_transfer_then_unpause_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "not authorized to pause")]
 fn test_unauthorized_address_cannot_pause() {
-    let (env, admin, _, _) = create_test_env();
+    let (env, admin, user, _) = create_test_env();
     let contract_id = initialize_contract(&env, &admin);
     let client = AxTokenClient::new(&env, &contract_id);
 
-    // No mock_all_auths: neither admin nor any pauser authorizes the call.
     let reason = soroban_sdk::Symbol::new(&env, "ROGUE");
-    client.pause(&reason);
+    assert!(client.try_pause(&admin, &reason).is_err());
+    env.mock_all_auths();
+    assert!(client.try_pause(&user, &reason).is_err());
+    assert!(!client.is_paused());
 }
 
 /// Admin recovery stays callable while paused and moves funds to a safe
@@ -1328,7 +1458,7 @@ fn test_admin_can_recover_while_paused() {
     env.ledger().set_sequence_number(1);
 
     let reason = soroban_sdk::Symbol::new(&env, "HACK");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
     assert!(client.is_paused());
 
     // Ordinary transfers are frozen, but admin can recover funds to a safe
@@ -1354,14 +1484,14 @@ fn test_transfer_from_reverts_with_paused_error_code() {
     assert_eq!(client.allowance(&user1, &user2), 500);
 
     let reason = soroban_sdk::Symbol::new(&env, "FREEZE");
-    client.pause(&reason);
+    client.pause(&admin, &reason);
     assert!(client.is_paused());
 
     // transfer_from surfaces a structured Paused error code (#1368).
-    let err = client
-        .transfer_from(&user2, &user1, &user3, &100i128)
-        .unwrap_err();
-    assert_eq!(err, TokenError::Paused);
+    assert_eq!(
+        client.try_transfer_from(&user2, &user1, &user3, &100i128),
+        Err(Ok(TokenError::Paused))
+    );
 
     // No state moved while paused.
     assert_eq!(client.balance(&user1), 1_000);
@@ -1381,9 +1511,7 @@ fn test_approve_transfer_from_flow_decrements_allowance() {
 
     client.approve(&user1, &user2, &500i128);
 
-    client
-        .transfer_from(&user2, &user1, &user3, &300i128)
-        .unwrap();
+    client.transfer_from(&user2, &user1, &user3, &300i128);
     assert_eq!(client.balance(&user1), 700);
     assert_eq!(client.balance(&user3), 300);
     assert_eq!(client.allowance(&user1, &user2), 200);
@@ -1402,10 +1530,10 @@ fn test_transfer_from_insufficient_allowance() {
 
     client.approve(&user1, &user2, &100i128);
 
-    let err = client
-        .transfer_from(&user2, &user1, &user3, &300i128)
-        .unwrap_err();
-    assert_eq!(err, TokenError::InsufficientAllowance);
+    assert_eq!(
+        client.try_transfer_from(&user2, &user1, &user3, &300i128),
+        Err(Ok(TokenError::InsufficientAllowance))
+    );
 }
 
 // ============================================================================
@@ -1430,8 +1558,10 @@ fn test_mint_up_to_balance_cap_then_revert() {
     assert_eq!(client.balance(&user1), 1_000);
 
     // A further mint reverts with a clear error code.
-    let err = client.mint(&admin, &user1, &1i128).unwrap_err();
-    assert_eq!(err, TokenError::BalanceCapExceeded);
+    assert_eq!(
+        client.try_mint(&admin, &user1, &1i128),
+        Err(Ok(TokenError::BalanceCapExceeded))
+    );
 }
 
 #[test]
@@ -1465,10 +1595,10 @@ fn test_transfer_from_exceeds_balance_cap_reverts() {
     env.ledger().set_sequence_number(1);
     client.approve(&user1, &user2, &500i128);
 
-    let err = client
-        .transfer_from(&user2, &user1, &user3, &300i128)
-        .unwrap_err();
-    assert_eq!(err, TokenError::BalanceCapExceeded);
+    assert_eq!(
+        client.try_transfer_from(&user2, &user1, &user3, &300i128),
+        Err(Ok(TokenError::BalanceCapExceeded))
+    );
 
     // Cap breach is atomic — nothing moved.
     assert_eq!(client.balance(&user1), 800);
@@ -1521,7 +1651,7 @@ fn test_balance_cap_governance_can_raise() {
     client.vote_on_proposal(&user1, &proposal_id, &true);
 
     env.ledger().set_timestamp(3_601);
-    client.set_max_balance_cap_via_governance(&proposal_id);
+    client.set_balance_cap_via_governance(&proposal_id);
     assert_eq!(client.get_max_balance_per_wallet(), 5_000);
 
     // Now minting above the old cap is permitted.
@@ -1547,8 +1677,10 @@ fn test_lowering_cap_does_not_force_reduce_existing_holder() {
     assert_eq!(client.balance(&user1), 1_000); // not force-reduced
 
     // user1 (already over the cap) cannot receive more.
-    let err = client.transfer(&user2, &user1, &100i128).unwrap_err();
-    assert_eq!(err, TokenError::BalanceCapExceeded);
+    assert_eq!(
+        client.try_transfer(&user2, &user1, &100i128),
+        Err(Ok(TokenError::BalanceCapExceeded.into()))
+    );
     assert_eq!(client.balance(&user1), 1_000); // unchanged
 }
 

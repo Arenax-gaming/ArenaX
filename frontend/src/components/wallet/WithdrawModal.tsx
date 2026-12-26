@@ -426,7 +426,7 @@ export function WithdrawModal({
           {step === "submitting" && (
             <div className="space-y-4 py-4 text-center" role="status" aria-live="polite">
               <div className="flex justify-center">
-                <Clock className="h-10 w-10 text-primary animate-spin" />
+                <Clock className="h-10 w-10 text-primary motion-safe:animate-spin" />
               </div>
               <div className="space-y-1">
                 <p className="text-base font-semibold text-foreground">

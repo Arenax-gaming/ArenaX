@@ -34,18 +34,18 @@ function AchievementSkeleton() {
     <Card>
       <CardHeader className="pb-3">
         <div className="flex items-center justify-between">
-          <div className="h-4 w-28 bg-muted rounded animate-pulse" />
-          <div className="h-3 w-16 bg-muted rounded animate-pulse" />
+          <div className="h-4 w-28 bg-muted rounded motion-safe:animate-pulse" />
+          <div className="h-3 w-16 bg-muted rounded motion-safe:animate-pulse" />
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
         {Array.from({ length: 5 }).map((_, i) => (
           <div key={i} className="flex items-center gap-3">
-            <div className="h-8 w-8 bg-muted rounded animate-pulse" />
+            <div className="h-8 w-8 bg-muted rounded motion-safe:animate-pulse" />
             <div className="flex-1 space-y-1.5">
               <div className="flex items-center justify-between">
-                <div className="h-3 w-24 bg-muted rounded animate-pulse" />
-                <div className="h-3 w-10 bg-muted rounded animate-pulse" />
+                <div className="h-3 w-24 bg-muted rounded motion-safe:animate-pulse" />
+                <div className="h-3 w-10 bg-muted rounded motion-safe:animate-pulse" />
               </div>
               <div className="h-1.5 bg-muted rounded-full" />
             </div>

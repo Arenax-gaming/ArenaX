@@ -108,7 +108,7 @@ export function TxProgressStepper({
             icon = <CheckCircle2 className="w-4 h-4" />;
           } else if (isCurrent) {
             circleBg = "border-cyan-500 bg-cyan-950/80 text-cyan-300 ring-4 ring-cyan-500/20";
-            icon = <Loader2 className="w-4 h-4 animate-spin" />;
+            icon = <Loader2 className="w-4 h-4 motion-safe:animate-spin" />;
           }
 
           return (
@@ -195,7 +195,7 @@ export function TxProgressStepper({
           className="flex items-center justify-between text-xs text-slate-400 bg-slate-800/40 rounded-lg p-2.5"
         >
           <div className="flex items-center gap-2">
-            <Clock className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
+            <Clock className="w-3.5 h-3.5 text-cyan-400 motion-safe:animate-pulse" />
             <span>
               {phase === "confirming"
                 ? "Waiting for ledger close confirmation (polling every 2s)..."

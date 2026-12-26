@@ -21,7 +21,7 @@ import { User, EloPoint } from "@/types/user";
 // Skeleton for loading state
 function ProfileSkeleton() {
   return (
-    <div className="py-4 max-w-[100vw] overflow-hidden mx-auto space-y-8 animate-pulse">
+    <div className="py-4 max-w-[100vw] overflow-hidden mx-auto space-y-8 motion-safe:animate-pulse">
       <div className="flex flex-col md:flex-row gap-8 items-start md:items-center bg-card border rounded-xl p-8 shadow-sm">
         <div className="h-32 w-32 rounded-full bg-muted" />
         <div className="flex-1 space-y-3">
@@ -210,7 +210,7 @@ export default function ProfilePage() {
 
   return (
     <ProtectedPage>
-      <div className="py-4 max-w-[100vw] overflow-hidden mx-auto space-y-8 animate-in fade-in duration-500">
+      <div className="py-4 max-w-[100vw] overflow-hidden mx-auto space-y-8 motion-safe:animate-in fade-in duration-500">
         {/* Header Section */}
         <div className="flex flex-col md:flex-row gap-8 items-start md:items-center bg-card border rounded-xl p-8 shadow-sm">
           <div className="relative group">
@@ -312,7 +312,7 @@ export default function ProfilePage() {
           <div className="space-y-8">
             <ReputationBalance userId={user.id} publicKey={user.stellarPublicKey} />
             {matchesLoading ? (
-              <div className="h-64 bg-muted animate-pulse rounded-xl" />
+              <div className="h-64 bg-muted motion-safe:animate-pulse rounded-xl" />
             ) : (
               <MatchHistory matches={matches} currentUserId={user.id} />
             )}

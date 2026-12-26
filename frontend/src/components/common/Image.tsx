@@ -245,7 +245,7 @@ export function ProgressiveImage({
             aria-hidden="true"
             className={cn(
               "absolute inset-0 h-full w-full",
-              !loaded && !prefersReducedMotion && "animate-pulse",
+              !loaded && !prefersReducedMotion && "motion-safe:animate-pulse",
               transitionClass,
               loaded ? "opacity-0" : "opacity-100"
             )}

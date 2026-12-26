@@ -92,7 +92,7 @@ export const PersonalRank: React.FC<PersonalRankProps> = ({ category, season, cl
   if (isLoading) {
     return (
       <div className={cn('mb-8 bg-gradient-to-r from-blue-600/20 to-purple-600/20 rounded-lg p-6 border border-primary/50', className)}>
-        <div className="animate-pulse h-20 bg-surface-raised rounded" />
+        <div className="motion-safe:animate-pulse h-20 bg-surface-raised rounded" />
       </div>
     )
   }
@@ -187,7 +187,7 @@ export const PersonalRank: React.FC<PersonalRankProps> = ({ category, season, cl
             'flex items-center gap-3 px-4 py-3 rounded-full shadow-2xl',
             'bg-gray-900/90 border border-primary/60 backdrop-blur-sm',
             'cursor-pointer hover:bg-gray-800/90 transition-colors',
-            'animate-in fade-in slide-in-from-bottom-2 duration-300',
+            'motion-safe:animate-in fade-in slide-in-from-bottom-2 duration-300',
           )}
           onClick={scrollToCard}
         >

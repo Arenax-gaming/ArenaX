@@ -59,7 +59,7 @@ export function UserMenu() {
 
       {open && (
         <div
-          className="absolute right-0 top-full mt-2 w-56 rounded-lg border bg-popover text-popover-foreground shadow-md py-1 z-50 animate-in fade-in slide-in-from-top-2 duration-200"
+          className="absolute right-0 top-full mt-2 w-56 rounded-lg border bg-popover text-popover-foreground shadow-md py-1 z-50 motion-safe:animate-in fade-in slide-in-from-top-2 duration-200"
           role="menu"
         >
           <div className="px-3 py-2 border-b border-border/50">

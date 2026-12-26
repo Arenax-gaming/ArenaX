@@ -165,7 +165,7 @@ export function PlayerComparison({
 
   return (
     <Card
-      className="border-primary/20 bg-card shadow-lg overflow-hidden animate-in fade-in duration-300"
+      className="border-primary/20 bg-card shadow-lg overflow-hidden motion-safe:animate-in fade-in duration-300"
       data-testid="player-comparison-view"
     >
       <CardHeader className="bg-muted/30 border-b pb-4">
@@ -283,7 +283,7 @@ export function PlayerComparison({
           </div>
         ) : isLoading ? (
           /* State: Loading single batch API request */
-          <div className="py-12 space-y-6 animate-pulse" data-testid="comparison-loading-skeleton">
+          <div className="py-12 space-y-6 motion-safe:animate-pulse" data-testid="comparison-loading-skeleton">
             <div className="grid grid-cols-2 gap-8 items-center max-w-2xl mx-auto">
               <div className="h-16 bg-muted rounded-xl" />
               <div className="h-16 bg-muted rounded-xl" />

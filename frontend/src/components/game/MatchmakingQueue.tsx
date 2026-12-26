@@ -45,7 +45,7 @@ export default function MatchmakingQueue({ gameMode, onCancel, onMatchFound }: M
       <div className="bg-card/60 backdrop-blur-lg rounded-2xl p-12 border border-border max-w-md w-full mx-4">
         <div className="text-center">
           <div className="relative mb-8" aria-hidden="true">
-            <div className="w-32 h-32 mx-auto rounded-full border-4 border-primary border-t-transparent animate-spin" />
+            <div className="w-32 h-32 mx-auto rounded-full border-4 border-primary border-t-transparent motion-safe:animate-spin" />
             <div className="absolute inset-0 flex items-center justify-center">
               <span className="text-4xl">🎮</span>
             </div>

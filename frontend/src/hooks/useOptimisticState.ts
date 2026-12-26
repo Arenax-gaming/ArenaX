@@ -26,6 +26,8 @@ import { useState, useCallback, useRef } from "react";
 import { trackStateUpdate } from "@/lib/stateMonitor";
 
 export interface UseOptimisticStateOptions<T> {
+  /** Called synchronously when the optimistic value is applied, before the async operation. */
+  onOptimistic?: (next: T, prev: T) => void;
   /** Called after the async operation resolves successfully. */
   onSuccess?: (next: T, prev: T) => void;
   /** Called after the async operation rejects (before rollback). */
@@ -58,7 +60,7 @@ export function useOptimisticState<T>(
   asyncOperation: (next: T) => Promise<T | void>,
   options: UseOptimisticStateOptions<T> = {}
 ): UseOptimisticStateResult<T> {
-  const { onSuccess, onError, rollbackDelayMs = 0, monitorName = "useOptimisticState" } = options;
+  const { onOptimistic, onSuccess, onError, rollbackDelayMs = 0, monitorName = "useOptimisticState" } = options;
 
   const [value, setValue] = useState<T>(initialValue);
   const [confirmedValue, setConfirmedValue] = useState<T>(initialValue);
@@ -100,6 +102,7 @@ export function useOptimisticState<T>(
       setIsPending(true);
 
       const previousConfirmed = confirmedValue;
+      onOptimistic?.(nextValue, previousConfirmed);
       const startTime = Date.now();
 
       trackStateUpdate({
@@ -160,7 +163,7 @@ export function useOptimisticState<T>(
         return false;
       }
     },
-    [confirmedValue, asyncOperation, onSuccess, onError, rollbackDelayMs]
+    [confirmedValue, asyncOperation, onOptimistic, onSuccess, onError, rollbackDelayMs]
   );
 
   return {

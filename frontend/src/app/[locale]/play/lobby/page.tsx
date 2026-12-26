@@ -239,7 +239,7 @@ export default function LobbyPage() {
     return (
       <div className="min-h-screen bg-gradient-to-br from-gray-900 via-purple-900 to-gray-900 flex items-center justify-center">
         <div className="text-center">
-          <div className="w-16 h-16 mx-auto rounded-full border-4 border-purple-500 border-t-transparent animate-spin mb-4" />
+          <div className="w-16 h-16 mx-auto rounded-full border-4 border-purple-500 border-t-transparent motion-safe:animate-spin mb-4" />
           <p className="text-foreground/80">Loading lobby…</p>
         </div>
       </div>
@@ -281,7 +281,7 @@ export default function LobbyPage() {
             {wsConnected ? (
               <Wifi className="w-4 h-4 text-emerald-400" />
             ) : (
-              <WifiOff className="w-4 h-4 text-amber-400 animate-pulse" />
+              <WifiOff className="w-4 h-4 text-amber-400 motion-safe:animate-pulse" />
             )}
             <span className={`text-xs ${wsConnected ? 'text-emerald-400' : 'text-amber-400'}`}>
               {wsConnected ? 'Live' : 'Reconnecting…'}

@@ -6,8 +6,38 @@ use crate::models::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
+use redis::aio::ConnectionManager;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// TTL (in seconds) for a content fingerprint stored in Redis.
+/// A user cannot re-submit identical content within this window.
+const POST_DEDUP_TTL_SECS: u64 = 600; // 10 minutes
+
+/// Build the Redis key that stores a user's content fingerprint.
+fn post_fingerprint_key(user_id: Uuid, fingerprint: &str) -> String {
+    format!("post_dedup:{}:{}", user_id, fingerprint)
+}
+
+/// Compute a SHA-256 fingerprint of the normalised post content.
+///
+/// Normalisation: lowercase + collapse all whitespace runs (tabs, newlines,
+/// multiple spaces) into a single space, then trim the result.  Title and
+/// content are concatenated so a post with the same body but a different title
+/// is treated as distinct.
+pub fn content_fingerprint(title: &str, content: &str) -> String {
+    let normalise = |s: &str| -> String {
+        s.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let normalised = format!("{}|{}", normalise(title), normalise(content));
+    let mut hasher = Sha256::new();
+    hasher.update(normalised.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
 
 /// Default page size for the community feed.
 pub const DEFAULT_FEED_LIMIT: i64 = 20;
@@ -139,11 +169,117 @@ fn build_feed_page(mut posts: Vec<CommunityPost>, limit: i64, cursor_endpoint: b
 
 pub struct SocialService {
     db_pool: PgPool,
+    /// Optional Redis connection for post-deduplication fingerprints.
+    /// When `None` (e.g. in tests that don't wire Redis) duplicate checking
+    /// is skipped so the service remains functional without Redis.
+    redis_conn: Option<ConnectionManager>,
 }
 
 impl SocialService {
     pub fn new(db_pool: PgPool) -> Self {
-        Self { db_pool }
+        Self { db_pool, redis_conn: None }
+    }
+
+    /// Attach a Redis connection manager so the service can store and check
+    /// content fingerprints for duplicate-post detection.
+    pub fn with_redis(mut self, redis_conn: ConnectionManager) -> Self {
+        self.redis_conn = Some(redis_conn);
+        self
+    }
+
+    // ── Community post creation with duplicate-content detection ────────────
+
+    /// Create a community post.
+    ///
+    /// Before writing to the database the content is normalised and hashed.
+    /// If the same user submitted an identical (case-insensitive,
+    /// whitespace-normalised) post within the last 10 minutes the request is
+    /// rejected with [`ApiError::ValidationError`] carrying the
+    /// `DUPLICATE_POST` code so the handler can answer 422.
+    ///
+    /// On success the fingerprint is stored in Redis with a 10-minute TTL so
+    /// the next identical submission within that window is rejected.  A Redis
+    /// failure is non-fatal (fail-open): the post is created even if the
+    /// fingerprint cannot be stored, so a Redis outage does not break posting.
+    pub async fn create_post(
+        &self,
+        author_id: Uuid,
+        title: String,
+        content: String,
+        category: String,
+    ) -> Result<CommunityPost, ApiError> {
+        let fingerprint = content_fingerprint(&title, &content);
+
+        // --- Duplicate check ---
+        if let Some(ref mut conn) = self.redis_conn.clone() {
+            let key = post_fingerprint_key(author_id, &fingerprint);
+            let exists: Option<String> = redis::cmd("GET")
+                .arg(&key)
+                .query_async(conn)
+                .await
+                .unwrap_or(None);
+
+            if exists.is_some() {
+                return Err(ApiError::ValidationError(
+                    "DUPLICATE_POST: identical content submitted within the last 10 minutes"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // --- Persist to database ---
+        let post_id = Uuid::new_v4();
+        let (author_username, author_avatar) = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT username, avatar_url FROM users WHERE id = $1",
+        )
+        .bind(author_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(ApiError::DatabaseError)?
+        .ok_or(ApiError::NotFound)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO community_posts
+                (id, author_id, title, content, category, likes, comments, is_active, created_at)
+            VALUES
+                ($1, $2, $3, $4, $5, 0, 0, true, NOW())
+            "#,
+        )
+        .bind(post_id)
+        .bind(author_id)
+        .bind(&title)
+        .bind(&content)
+        .bind(&category)
+        .execute(&self.db_pool)
+        .await
+        .map_err(ApiError::DatabaseError)?;
+
+        // --- Store fingerprint in Redis (fail-open) ---
+        if let Some(ref mut conn) = self.redis_conn.clone() {
+            let key = post_fingerprint_key(author_id, &fingerprint);
+            let _: Result<(), _> = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("EX")
+                .arg(POST_DEDUP_TTL_SECS)
+                .query_async(conn)
+                .await;
+        }
+
+        Ok(CommunityPost {
+            id: post_id,
+            author_id,
+            author_username,
+            author_avatar,
+            title,
+            content,
+            category,
+            likes: 0,
+            comments: 0,
+            is_liked: false,
+            created_at: Utc::now(),
+        })
     }
 
     /// Get user's friends list
