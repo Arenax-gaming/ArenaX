@@ -125,6 +125,72 @@ export async function postChatMessage(input: {
   };
 }
 
+/** Page size for chat history requests. */
+export const CHAT_HISTORY_PAGE_SIZE = 50;
+
+export interface ChatHistoryPage {
+  /** Messages oldest first. */
+  lines: ChatLine[];
+  /** Whether older messages may exist before the first line of this page. */
+  hasMore: boolean;
+}
+
+type RawChatLine = Partial<ChatLine> & {
+  room_id?: string;
+  sender_id?: string;
+  created_at?: string;
+};
+
+/**
+ * Fetch one page of a room's history from `GET /api/chat/history`, oldest first.
+ * Without `before` it returns the newest `limit` messages; with `before` (a
+ * message id) it returns the `limit` messages just older than that message.
+ */
+export async function fetchChatHistory(input: {
+  roomId: string;
+  before?: string;
+  limit?: number;
+}): Promise<ChatHistoryPage> {
+  const limit = input.limit ?? CHAT_HISTORY_PAGE_SIZE;
+  const params = new URLSearchParams({ room: input.roomId, limit: String(limit) });
+  if (input.before) params.set("before", input.before);
+  const response = await fetch(`/api/chat/history?${params.toString()}`, {
+    credentials: "include",
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to load chat history (${response.status})`);
+  }
+  const payload = (await response.json()) as { data?: RawChatLine[] };
+  const raw = Array.isArray(payload.data) ? payload.data : [];
+  const lines = raw
+    .filter((line): line is RawChatLine & { id: string; body: string } =>
+      typeof line.id === "string" && typeof line.body === "string",
+    )
+    .map((line) => ({
+      id: line.id,
+      roomId: line.roomId ?? line.room_id ?? input.roomId,
+      senderId: line.senderId ?? line.sender_id ?? "",
+      body: line.body,
+      createdAt: line.createdAt ?? line.created_at ?? "",
+    }));
+  return { lines, hasMore: lines.length >= limit };
+}
+
+/**
+ * Prepend an older page to `current`, dropping any message already shown so
+ * overlapping pages never render a message twice.
+ */
+export function prependOlder(current: ChatLine[], older: ChatLine[]): ChatLine[] {
+  const seen = new Set(current.map((line) => line.id));
+  const fresh: ChatLine[] = [];
+  for (const line of older) {
+    if (seen.has(line.id)) continue;
+    seen.add(line.id);
+    fresh.push(line);
+  }
+  return fresh.length ? [...fresh, ...current] : current;
+}
+
 export function parseChatEvent(raw: string, roomId: string): ChatLine | null {
   try {
     const message = JSON.parse(raw) as {

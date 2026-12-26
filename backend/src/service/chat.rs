@@ -249,12 +249,33 @@ impl ChatService {
     }
 
     pub async fn history(&self, reader: Uuid, room_id: &str, limit: usize) -> Result<Vec<ChatLine>, ChatError> {
+        self.history_before(reader, room_id, limit, None).await
+    }
+
+    /// The newest `limit` lines of a room, oldest first. With `before`, only
+    /// lines older than the message with that id are returned, which is how a
+    /// client pages backwards through history. An unknown `before` id (for
+    /// example a message already trimmed from the capped history) returns an
+    /// empty page rather than repeating the newest lines.
+    pub async fn history_before(
+        &self,
+        reader: Uuid,
+        room_id: &str,
+        limit: usize,
+        before: Option<Uuid>,
+    ) -> Result<Vec<ChatLine>, ChatError> {
         authorize_chat_channel(reader, room_id).map_err(|error| match error {
             ChatAuthError::Forbidden(reason) => ChatError::Forbidden(reason),
             ChatAuthError::Invalid(reason) => ChatError::InvalidRoom(reason),
         })?;
         let limit = limit.clamp(1, HISTORY_LIMIT as usize);
         let mut lines = self.load(room_id).await?;
+        if let Some(before) = before {
+            match lines.iter().position(|line| line.id == before) {
+                Some(index) => lines.truncate(index),
+                None => return Ok(Vec::new()),
+            }
+        }
         if lines.len() > limit {
             lines = lines.split_off(lines.len() - limit);
         }
@@ -359,6 +380,8 @@ struct SendChatBody {
 struct HistoryQuery {
     room: String,
     limit: Option<usize>,
+    /// Return only messages older than the message with this id.
+    before: Option<Uuid>,
 }
 
 fn chat_error(error: ChatError) -> ApiError {
@@ -432,7 +455,7 @@ async fn chat_history(
     let reader = sender_id(&req, jwt.get_ref()).await?;
     let room = query.room.trim_start_matches("chat:");
     let lines = chat
-        .history(reader, room, query.limit.unwrap_or(50))
+        .history_before(reader, room, query.limit.unwrap_or(50), query.before)
         .await
         .map_err(chat_error)?;
     Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -494,6 +517,48 @@ mod tests {
         assert_eq!(published.len(), 2);
         assert!(published.iter().any(|line| line.room_id.starts_with("tournament:")));
         assert!(published.iter().any(|line| line.room_id.starts_with("dm:")));
+    }
+
+    #[tokio::test]
+    async fn history_pages_backwards_with_a_before_cursor() {
+        let chat = ChatService::memory();
+        let ada = Uuid::from_u128(10);
+        let room = "room:community".to_string();
+        let mut sent = Vec::new();
+        for i in 0..7 {
+            sent.push(chat.send(ada, &room, &format!("message {i}")).await.unwrap());
+        }
+
+        let newest = chat.history_before(ada, &room, 3, None).await.unwrap();
+        assert_eq!(bodies(&newest), ["message 4", "message 5", "message 6"]);
+
+        let older = chat
+            .history_before(ada, &room, 3, Some(newest[0].id))
+            .await
+            .unwrap();
+        assert_eq!(bodies(&older), ["message 1", "message 2", "message 3"]);
+
+        let oldest = chat
+            .history_before(ada, &room, 3, Some(older[0].id))
+            .await
+            .unwrap();
+        assert_eq!(bodies(&oldest), ["message 0"]);
+
+        let past_start = chat
+            .history_before(ada, &room, 3, Some(sent[0].id))
+            .await
+            .unwrap();
+        assert!(past_start.is_empty());
+
+        let unknown = chat
+            .history_before(ada, &room, 3, Some(Uuid::from_u128(404)))
+            .await
+            .unwrap();
+        assert!(unknown.is_empty());
+    }
+
+    fn bodies(lines: &[ChatLine]) -> Vec<&str> {
+        lines.iter().map(|line| line.body.as_str()).collect()
     }
 
     #[test]
